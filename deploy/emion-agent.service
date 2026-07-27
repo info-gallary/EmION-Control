@@ -1,0 +1,27 @@
+# systemd unit for the EmION-RPi node agent — auto-start on boot, auto-restart.
+#
+# Install on each Raspberry Pi (after deploying the agent from the GUI once):
+#   sudo cp ~/emion_agent/emion-agent.service /etc/systemd/system/  (or scp this file)
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now emion-agent
+#
+# You can push those commands to every Pi from the GUI (Manage -> Remote
+# command, via SSH) or:  ssh pi@<ip> 'sudo systemctl enable --now emion-agent'
+#
+# If your username is not "pi", edit User= and the two paths below.
+
+[Unit]
+Description=EmION-RPi swarm node agent (Algorithm XIV)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/emion_agent
+ExecStart=/usr/bin/python3 /home/pi/emion_agent/agent.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

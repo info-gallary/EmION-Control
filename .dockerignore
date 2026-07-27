@@ -1,0 +1,9 @@
+.venv/
+dist/
+data/
+models/
+.sim_swarm/
+__pycache__/
+*.pyc
+control_center/data/
+*.docx

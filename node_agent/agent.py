@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""EmION-RPi node agent — Algorithm XIV on a Raspberry Pi 5.
+
+Single-file, Python 3 standard-library only (onnxruntime is optional and
+used when installed). Deployed over SSH by the control center, or started
+locally in simulation mode.
+
+Implements, per Algorithm XIV (ONNX-Based Local-Global Knowledge Sharing
+and Topology-Aware Inference):
+  step 1-3 : init, telemetry collection/normalization, ONNX inference
+  step 4   : signed compact knowledge packet
+  step 5-7 : severity-based routing to Primary/Backup Cluster Head or
+             trusted neighbour, with store-carry-forward fallback
+  step 8   : cluster-head verification, dedup, fusion, signed summaries
+  step 12  : verified model update with hash/signature/version check,
+             rollback copy, test inference before activation
+  step 13  : event logging + heartbeats to the Ground Authority
+
+Roles (set in config.json, changeable live from the control center):
+  NODE | CLUSTER_HEAD_PRIMARY | CLUSTER_HEAD_BACKUP
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+MODELS_DIR = BASE_DIR / "models"
+ACTIVE_MODEL = MODELS_DIR / "active.onnx"
+BACKUP_MODEL = MODELS_DIR / "previous.onnx"
+MODEL_META = MODELS_DIR / "active_meta.json"
+
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
+
+# --------------------------------------------------------------------------
+# config / crypto helpers (mirrors control_center/security.py)
+# --------------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "node_id": "rpi-unnamed",
+    "role": "NODE",
+    "cluster": "cluster-1",
+    "swarm_key": "",
+    "ground_url": "http://127.0.0.1:8000",
+    "agent_port": 8800,
+    "peers": {"primary": None, "backup": None, "neighbour": None},
+    "thresholds": {"suspicious": 0.6, "critical": 0.85},
+    "telemetry_interval_s": 3.0,
+    "heartbeat_interval_s": 5.0,
+    "contact_plan": {"always_on": True, "period_s": 60, "window_s": 20},
+    "simulate": False,
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        try:
+            cfg.update(json.loads(CONFIG_FILE.read_text()))
+        except Exception:
+            pass
+    return cfg
+
+
+CFG = load_config()
+LOCK = threading.RLock()
+
+
+def save_config():
+    with LOCK:
+        CONFIG_FILE.write_text(json.dumps(CFG, indent=2))
+
+
+def canonical(payload):
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
+def sign(payload):
+    return hmac.new(CFG["swarm_key"].encode(), canonical(payload),
+                    hashlib.sha256).hexdigest()
+
+
+def verify(payload, sig):
+    return bool(sig) and hmac.compare_digest(sign(payload), sig)
+
+
+def envelope(kind, body):
+    p = {"kind": kind, "ts": time.time(), "body": body}
+    p["sig"] = sign({k: v for k, v in p.items() if k != "sig"})
+    return p
+
+
+def check_envelope(env, max_age_s=900.0):
+    sig = env.get("sig", "")
+    payload = {k: v for k, v in env.items() if k != "sig"}
+    if not verify(payload, sig):
+        return False
+    return abs(time.time() - float(env.get("ts", 0))) <= max_age_s
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+
+
+def http_post(url, obj, timeout=6):
+    data = json.dumps(obj).encode()
+    req = urllib.request.Request(url, data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+# --------------------------------------------------------------------------
+# step 2 — telemetry collection & normalization
+# --------------------------------------------------------------------------
+
+_sim_state = {"anomaly_until": 0.0, "auth_fail": 0}
+
+
+def inject_anomaly(seconds=30):
+    _sim_state["anomaly_until"] = time.time() + seconds
+
+
+def collect_telemetry():
+    """Normalized 0..1 feature dict from the local system (or simulation)."""
+    if CFG.get("simulate") or not sys.platform.startswith("linux"):
+        anomalous = time.time() < _sim_state["anomaly_until"]
+        base = 0.65 if anomalous else 0.15
+        jitter = lambda: max(0.0, min(1.0, base + random.gauss(0, 0.08)))
+        if anomalous:
+            _sim_state["auth_fail"] += random.random() < 0.5
+        feats = {
+            "cpu_load": jitter(), "mem_used": jitter(), "temp": jitter(),
+            "disk_used": max(0.0, min(1.0, 0.3 + random.gauss(0, 0.02))),
+            "net_err": jitter() if anomalous else abs(random.gauss(0, 0.02)),
+            "auth_fail": min(1.0, _sim_state["auth_fail"] / 10.0),
+        }
+    else:
+        try:
+            load1 = float(Path("/proc/loadavg").read_text().split()[0])
+            cpu_load = min(1.0, load1 / (os.cpu_count() or 4))
+        except Exception:
+            cpu_load = 0.0
+        try:
+            mem = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                k, v = line.split(":", 1)
+                mem[k] = float(v.strip().split()[0])
+            mem_used = 1.0 - (mem.get("MemAvailable", 0) / max(mem.get("MemTotal", 1), 1))
+        except Exception:
+            mem_used = 0.0
+        try:
+            temp_c = float(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000.0
+            temp = max(0.0, min(1.0, (temp_c - 30.0) / 55.0))  # 30-85 C -> 0-1
+        except Exception:
+            temp = 0.0
+        try:
+            du = shutil.disk_usage("/")
+            disk_used = du.used / du.total
+        except Exception:
+            disk_used = 0.0
+        try:
+            out = subprocess.run(
+                ["journalctl", "-q", "--since", "-5min", "-t", "sshd",
+                 "-g", "Failed password"],
+                capture_output=True, text=True, timeout=5)
+            auth_fail = min(1.0, len(out.stdout.splitlines()) / 10.0)
+        except Exception:
+            auth_fail = 0.0
+        feats = {"cpu_load": cpu_load, "mem_used": mem_used, "temp": temp,
+                 "disk_used": disk_used, "net_err": 0.0, "auth_fail": auth_fail}
+    feats["host"] = local_ip()
+    return feats
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+FEATURE_ORDER = ["cpu_load", "mem_used", "temp", "disk_used", "net_err", "auth_fail"]
+
+
+# --------------------------------------------------------------------------
+# step 3 — inference (ONNX Runtime, heuristic fallback)
+# --------------------------------------------------------------------------
+
+_ort_session = None
+_model_version = "-"
+
+
+def load_model():
+    global _ort_session, _model_version
+    _ort_session = None
+    _model_version = "-"
+    if MODEL_META.exists():
+        try:
+            _model_version = json.loads(MODEL_META.read_text()).get("version", "-")
+        except Exception:
+            pass
+    if ort and ACTIVE_MODEL.exists():
+        try:
+            _ort_session = ort.InferenceSession(str(ACTIVE_MODEL),
+                                                providers=["CPUExecutionProvider"])
+            log(f"ONNX model {_model_version} loaded")
+        except Exception as e:
+            log(f"ONNX load failed ({e}); using heuristic scorer")
+
+
+def run_inference(feats, session=None):
+    """Return (score 0..1, label). Uses ONNX when available, else heuristic."""
+    session = session if session is not None else _ort_session
+    x = [float(feats.get(k, 0.0)) for k in FEATURE_ORDER]
+    score = None
+    if session is not None:
+        try:
+            import numpy  # onnxruntime ships numpy
+            inp = session.get_inputs()[0]
+            arr = numpy.array([x], dtype=numpy.float32)
+            need = 1
+            for d in inp.shape[1:]:
+                if isinstance(d, int):
+                    need *= d
+            if need != len(x):  # pad/trim to model input size
+                arr = numpy.resize(arr, (1, need)).astype(numpy.float32)
+            out = session.run(None, {inp.name: arr.reshape([1, -1])})[0]
+            flat = numpy.asarray(out).flatten().astype(float)
+            score = float(1.0 / (1.0 + pow(2.718281828, -flat[0]))) \
+                if flat[0] < 0 or flat[0] > 1 else float(flat[0])
+        except Exception as e:
+            log(f"inference error, heuristic fallback: {e}")
+    if score is None:
+        # heuristic: weighted anomaly evidence, matches EmAD feature intuition
+        w = {"cpu_load": .2, "mem_used": .15, "temp": .2, "disk_used": .05,
+             "net_err": .2, "auth_fail": .2}
+        score = sum(w[k] * float(feats.get(k, 0.0)) for k in w)
+        score = max(0.0, min(1.0, score * 1.6))
+    th = CFG["thresholds"]
+    label = ("CRITICAL" if score >= th["critical"] else
+             "SUSPICIOUS" if score >= th["suspicious"] else "NORMAL")
+    return score, label
+
+
+# --------------------------------------------------------------------------
+# steps 4-7 — knowledge packets & topology-aware routing
+# --------------------------------------------------------------------------
+
+_pkt_counter = 0
+STORE_QUEUE = deque(maxlen=500)   # store-carry-forward buffer (step 7)
+ROUTING_PENALTIES = {}            # node_id -> until_ts (step 6)
+
+# reported in every heartbeat so the ground dashboard has a continuous view of
+# local inference, not just the packets that were routed to it
+INFER_COUNTS = {"NORMAL": 0, "SUSPICIOUS": 0, "CRITICAL": 0}
+LAST_RESULT = {"score": None, "label": None, "t": 0.0}
+
+
+def make_packet(feats, score, label):
+    global _pkt_counter
+    _pkt_counter += 1
+    body = {
+        "packet_id": f"{CFG['node_id']}-{int(time.time())}-{_pkt_counter}",
+        "source": CFG["node_id"],
+        "cluster": CFG["cluster"],
+        "prediction": label,
+        "score": round(score, 4),
+        "confidence": round(abs(score - 0.5) * 2, 4),
+        "evidence": {k: round(float(feats.get(k, 0)), 3) for k in FEATURE_ORDER},
+        "model_version": _model_version,
+    }
+    return envelope("knowledge_packet", body)
+
+
+def in_contact_window():
+    cp = CFG["contact_plan"]
+    if cp.get("always_on", True):
+        return True
+    return (time.time() % cp.get("period_s", 60)) < cp.get("window_s", 20)
+
+
+def send_packet_to(addr, pkt):
+    if not addr:
+        return False
+    try:
+        http_post(f"http://{addr}/packet", pkt, timeout=4)
+        return True
+    except Exception:
+        return False
+
+
+def send_to_ground(path, obj):
+    try:
+        http_post(f"{CFG['ground_url']}{path}", obj, timeout=6)
+        return True
+    except Exception:
+        return False
+
+
+def route_packet(pkt, label):
+    """Severity-based delivery per steps 5-7."""
+    peers = CFG.get("peers", {})
+    primary, backup = peers.get("primary"), peers.get("backup")
+    neighbour = peers.get("neighbour")
+    i_am_ch = CFG["role"].startswith("CLUSTER_HEAD")
+
+    if i_am_ch:  # cluster heads ingest their own packets directly
+        CH.ingest(pkt)
+        return "self"
+
+    if label == "NORMAL":
+        STORE_QUEUE.append(pkt)
+        return "queued"
+
+    if label == "SUSPICIOUS":
+        for addr in (primary, backup, neighbour):
+            if send_packet_to(addr, pkt):
+                return addr
+        if send_to_ground("/ingest/packet", pkt):
+            return "ground"
+        STORE_QUEUE.append(pkt)
+        return "stored"
+
+    # CRITICAL: primary + backup + trusted neighbour (step 6)
+    delivered = [a for a in (primary, backup, neighbour) if send_packet_to(a, pkt)]
+    if not delivered and send_to_ground("/ingest/packet", pkt):
+        delivered = ["ground"]
+    if not delivered:
+        STORE_QUEUE.append(pkt)
+        return "stored"
+    src = pkt["body"]["source"]
+    ROUTING_PENALTIES[src] = time.time() + 120  # reduce routing preference
+    return ",".join(delivered)
+
+
+def flush_queue():
+    """Transmit stored NORMAL packets during a contact window (step 5/7)."""
+    if not STORE_QUEUE or not in_contact_window():
+        return
+    peers = CFG.get("peers", {})
+    target = peers.get("primary") or peers.get("backup") or peers.get("neighbour")
+    sent = 0
+    while STORE_QUEUE and sent < 20:
+        pkt = STORE_QUEUE.popleft()
+        ok = send_packet_to(target, pkt) if target else \
+            send_to_ground("/ingest/packet", pkt)
+        if not ok:
+            STORE_QUEUE.appendleft(pkt)
+            break
+        sent += 1
+
+
+# --------------------------------------------------------------------------
+# step 8 — cluster-head aggregation
+# --------------------------------------------------------------------------
+
+class ClusterHead:
+    def __init__(self):
+        self.buffer = []
+        self.seen = deque(maxlen=2000)
+        self.lock = threading.Lock()
+
+    def ingest(self, pkt):
+        if not check_envelope(pkt):
+            send_to_ground("/ingest/event", {
+                "type": "packet_rejected", "node": CFG["node_id"],
+                "detail": "bad signature or stale packet"})
+            return False
+        body = pkt["body"]
+        with self.lock:
+            if body["packet_id"] in self.seen:  # duplicate removal
+                return True
+            self.seen.append(body["packet_id"])
+            self.buffer.append(body)
+        if body["prediction"] == "CRITICAL":  # urgent forward
+            send_to_ground("/ingest/packet", pkt)
+        return True
+
+    def fuse_and_report(self):
+        with self.lock:
+            batch, self.buffer = self.buffer, []
+        if not batch:
+            return
+        by_src = {}
+        for b in batch:
+            by_src.setdefault(b["source"], []).append(b)
+        summary = {
+            "cluster": CFG["cluster"],
+            "cluster_head": CFG["node_id"],
+            "packet_count": len(batch),
+            "nodes": {
+                src: {
+                    "count": len(items),
+                    "mean_score": round(sum(i["score"] for i in items) / len(items), 4),
+                    "worst": max(items, key=lambda i: i["score"])["prediction"],
+                } for src, items in by_src.items()
+            },
+            "incidents": [b for b in batch if b["prediction"] != "NORMAL"][:20],
+        }
+        send_to_ground("/ingest/summary", envelope("cluster_summary", summary))
+
+
+CH = ClusterHead()
+
+
+# --------------------------------------------------------------------------
+# step 12 — verified model update & rollback
+# --------------------------------------------------------------------------
+
+def apply_model_update(manifest):
+    """Verify signature/hash/version, back up, test-infer, then activate."""
+    required = {k: manifest.get(k) for k in ("version", "file", "sha256", "thresholds")}
+    if not verify(required, manifest.get("sig", "")):
+        return {"ok": False, "error": "manifest signature invalid"}
+    if manifest["version"] == _model_version:
+        return {"ok": True, "detail": "already on this version"}
+
+    MODELS_DIR.mkdir(exist_ok=True)
+    tmp = MODELS_DIR / "incoming.onnx"
+    try:
+        urllib.request.urlretrieve(manifest["url"], tmp)
+    except Exception as e:
+        return {"ok": False, "error": f"download failed: {e}"}
+
+    h = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    if h != manifest["sha256"]:
+        tmp.unlink(missing_ok=True)
+        return {"ok": False, "error": "hash mismatch — update rejected"}
+
+    if ort:  # test inference before activation
+        try:
+            test = ort.InferenceSession(str(tmp), providers=["CPUExecutionProvider"])
+            run_inference({k: 0.1 for k in FEATURE_ORDER}, session=test)
+        except Exception as e:
+            tmp.unlink(missing_ok=True)
+            return {"ok": False, "error": f"test inference failed: {e}"}
+
+    if ACTIVE_MODEL.exists():  # keep previous model for rollback
+        shutil.copy2(ACTIVE_MODEL, BACKUP_MODEL)
+    shutil.move(str(tmp), ACTIVE_MODEL)
+    MODEL_META.write_text(json.dumps({"version": manifest["version"],
+                                      "sha256": manifest["sha256"],
+                                      "activated": time.time()}))
+    with LOCK:
+        CFG["thresholds"] = manifest.get("thresholds", CFG["thresholds"])
+        save_config()
+    load_model()
+    send_to_ground("/ingest/event", {"type": "model_activated",
+                                     "node": CFG["node_id"],
+                                     "detail": f"version {manifest['version']}"})
+    return {"ok": True, "detail": f"activated {manifest['version']}"}
+
+
+def rollback_model():
+    if not BACKUP_MODEL.exists():
+        return {"ok": False, "error": "no previous model to roll back to"}
+    shutil.copy2(BACKUP_MODEL, ACTIVE_MODEL)
+    MODEL_META.write_text(json.dumps({"version": "rollback", "activated": time.time()}))
+    load_model()
+    send_to_ground("/ingest/event", {"type": "model_rollback",
+                                     "node": CFG["node_id"], "detail": "rolled back"})
+    return {"ok": True, "detail": "rolled back to previous model"}
+
+
+# --------------------------------------------------------------------------
+# agent HTTP API (control center + peer nodes talk to this)
+# --------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _json(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(n).decode() or "{}")
+
+    def do_GET(self):
+        if self.path == "/status":
+            self._json({"node_id": CFG["node_id"], "role": CFG["role"],
+                        "cluster": CFG["cluster"], "model_version": _model_version,
+                        "queue": len(STORE_QUEUE), "onnx_runtime": ort is not None,
+                        "penalties": ROUTING_PENALTIES})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        try:
+            body = self._body()
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+
+        if self.path == "/packet":            # peer -> cluster head
+            ok = CH.ingest(body)
+            return self._json({"ok": ok})
+
+        if self.path == "/inject":            # demo: force an anomaly
+            inject_anomaly(int(body.get("seconds", 30)))
+            return self._json({"ok": True, "detail": "anomaly injected"})
+
+        # everything below must be signed by the ground authority
+        if not check_envelope(body):
+            return self._json({"ok": False, "error": "signature check failed"}, 403)
+        cmd = body.get("body", {})
+
+        if self.path == "/config":            # live role/peer/threshold change
+            with LOCK:
+                for k in ("role", "cluster", "peers", "thresholds",
+                          "contact_plan", "ground_url", "node_id"):
+                    if k in cmd:
+                        CFG[k] = cmd[k]
+                save_config()
+            log(f"config updated: role={CFG['role']} peers={CFG.get('peers')}")
+            return self._json({"ok": True, "role": CFG["role"]})
+
+        if self.path == "/model/update":
+            return self._json(apply_model_update(cmd))
+
+        if self.path == "/model/rollback":
+            return self._json(rollback_model())
+
+        if self.path == "/command":           # remote shell (signed only)
+            try:
+                r = subprocess.run(cmd.get("command", "true"), shell=True,
+                                   capture_output=True, text=True, timeout=60)
+                return self._json({"ok": True, "exit_code": r.returncode,
+                                   "stdout": r.stdout[-8000:], "stderr": r.stderr[-4000:]})
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)})
+
+        return self._json({"error": "not found"}, 404)
+
+
+# --------------------------------------------------------------------------
+# main loops
+# --------------------------------------------------------------------------
+
+def telemetry_loop():
+    while True:
+        try:
+            feats = collect_telemetry()
+            score, label = run_inference(feats)
+            INFER_COUNTS[label] = INFER_COUNTS.get(label, 0) + 1
+            LAST_RESULT.update(score=round(score, 4), label=label, t=time.time())
+            pkt = make_packet(feats, score, label)
+            routed = route_packet(pkt, label)
+            if label != "NORMAL":
+                log(f"{label} score={score:.2f} -> {routed}")
+            flush_queue()
+        except Exception as e:
+            log(f"telemetry loop error: {e}")
+        time.sleep(float(CFG.get("telemetry_interval_s", 3)))
+
+
+def heartbeat_loop():
+    while True:
+        try:
+            feats = collect_telemetry()
+            send_to_ground("/ingest/heartbeat", envelope("heartbeat", {
+                "node_id": CFG["node_id"], "role": CFG["role"],
+                "cluster": CFG["cluster"], "model_version": _model_version,
+                "queue": len(STORE_QUEUE), "telemetry": feats,
+                "agent_port": CFG["agent_port"],
+                "inference": dict(LAST_RESULT), "counts": dict(INFER_COUNTS),
+            }))
+        except Exception:
+            pass
+        time.sleep(float(CFG.get("heartbeat_interval_s", 5)))
+
+
+def fusion_loop():
+    while True:
+        try:
+            if CFG["role"].startswith("CLUSTER_HEAD"):
+                CH.fuse_and_report()
+        except Exception as e:
+            log(f"fusion error: {e}")
+        time.sleep(10)
+
+
+def main():
+    log(f"agent starting: {CFG['node_id']} role={CFG['role']} "
+        f"port={CFG['agent_port']} onnxruntime={'yes' if ort else 'no'}")
+    MODELS_DIR.mkdir(exist_ok=True)
+    load_model()
+    for fn in (telemetry_loop, heartbeat_loop, fusion_loop):
+        threading.Thread(target=fn, daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", int(CFG["agent_port"])), Handler)
+    log(f"agent HTTP API on :{CFG['agent_port']}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

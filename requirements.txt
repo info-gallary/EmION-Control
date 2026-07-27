@@ -1,0 +1,10 @@
+# Control center (laptop) — Python 3.10+
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+paramiko>=3.4
+
+# Optional, only for exporting EmAD models to ONNX on this machine:
+#   pip install torch onnx
+# The Raspberry Pi 5 nodes need NOTHING from this file — the agent is pure
+# stdlib. For real ONNX inference on the Pi:  pip install onnxruntime numpy

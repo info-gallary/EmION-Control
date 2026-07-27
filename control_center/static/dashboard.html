@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmION-RPi Telemetry Dashboard</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #fcfcfb; --page: #f9f9f7;
+    --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+    --grid: #e1e0d9; --baseline: #c3c2b7;
+    --border: rgba(11,11,11,0.10);
+    --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+    --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+    --accent: #2a78d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface: #1a1a19; --page: #0d0d0d;
+      --ink: #ffffff; --ink-2: #c3c2b7; --muted: #898781;
+      --grid: #2c2c2a; --baseline: #383835;
+      --border: rgba(255,255,255,0.10);
+      --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+      --accent: #3987e5;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--page); color: var(--ink); font-size: 14px;
+         padding: 16px; max-width: 1500px; margin: 0 auto; }
+  h1 { font-size: 18px; font-weight: 650; }
+  h2 { font-size: 13px; font-weight: 600; color: var(--ink-2); text-transform: uppercase;
+       letter-spacing: .06em; margin-bottom: 2px; }
+  .cap { font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; }
+  .spacer { flex: 1; }
+  a { color: var(--accent); text-decoration: none; font-size: 13px; }
+  a:hover { text-decoration: underline; }
+  .card { background: var(--surface); border: 1px solid var(--border);
+          border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  /* filters — one row above the charts */
+  .filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+             margin-bottom: 14px; }
+  select, input, button { font: inherit; font-size: 13px; padding: 6px 9px; border-radius: 7px;
+    border: 1px solid var(--baseline); background: var(--surface); color: var(--ink); }
+  button { cursor: pointer; border-color: var(--border); }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  /* tiles */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px,1fr)); gap: 10px; }
+  .tile .label { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 5px; }
+  .tile .value { font-size: 28px; font-weight: 650; margin-top: 2px; }
+  .tile .hint { font-size: 11.5px; color: var(--muted); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+  /* charts */
+  .chart-wrap { position: relative; overflow-x: auto; }
+  svg { display: block; width: 100%; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px;
+            color: var(--ink-2); margin-bottom: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface);
+         border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;
+         font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.14); opacity: 0;
+         transition: opacity .09s; white-space: nowrap; z-index: 5;
+         font-variant-numeric: tabular-nums; }
+  .tip b { font-weight: 600; }
+  /* tables */
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 11.5px; color: var(--muted); font-weight: 600;
+       padding: 6px 8px; border-bottom: 1px solid var(--grid);
+       text-transform: uppercase; letter-spacing: .04em; position: sticky; top: 0;
+       background: var(--surface); }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--grid);
+       font-variant-numeric: tabular-nums; vertical-align: top; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .scroll { max-height: 380px; overflow: auto; }
+  .sev { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; font-size: 11.5px; }
+  .muted { color: var(--muted); }
+  .right { text-align: right; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>📊 Telemetry Dashboard</h1>
+  <a href="/">← Control Center</a>
+  <span class="spacer"></span>
+  <span class="mono muted" id="uptime"></span>
+  <button id="liveBtn" class="on" onclick="toggleLive()">⏸ Pause live</button>
+  <a href="/api/log/export" download>⬇ Export log (JSONL)</a>
+</header>
+
+<div class="filters">
+  <label class="muted" for="nodeSel">Node</label>
+  <select id="nodeSel" onchange="refresh()"><option value="">All nodes (fleet mean)</option></select>
+  <label class="muted" for="rangeSel">Range</label>
+  <select id="rangeSel" onchange="refresh()">
+    <option value="300">Last 5 min</option>
+    <option value="900" selected>Last 15 min</option>
+    <option value="3600">Last 1 hour</option>
+    <option value="0">All data</option>
+  </select>
+  <span class="spacer"></span>
+  <button id="tblBtn" onclick="toggleTables()">▦ Table view</button>
+</div>
+
+<div class="tiles" style="margin-bottom:14px">
+  <div class="card tile" style="margin:0"><div class="label">Nodes reporting</div>
+    <div class="value" id="tNodes">–</div><div class="hint" id="tOnline"></div></div>
+  <div class="card tile" style="margin:0"><div class="label"><span class="dot" style="background:var(--good)"></span>✔ Normal</div>
+    <div class="value" id="tNormal">0</div><div class="hint">inferences</div></div>
+  <div class="card tile" style="margin:0"><div class="label"><span class="dot" style="background:var(--warning)"></span>⚠ Suspicious</div>
+    <div class="value" id="tSusp">0</div><div class="hint">inferences</div></div>
+  <div class="card tile" style="margin:0"><div class="label"><span class="dot" style="background:var(--critical)"></span>⛔ Critical</div>
+    <div class="value" id="tCrit">0</div><div class="hint">inferences</div></div>
+  <div class="card tile" style="margin:0"><div class="label">Active model</div>
+    <div class="value" id="tModel" style="font-size:20px">–</div><div class="hint" id="tModelHint"></div></div>
+</div>
+
+<div class="card">
+  <h2>Node health over time</h2>
+  <div class="cap" id="healthCap">CPU load, memory and SoC temperature — normalized 0–100%</div>
+  <div class="legend">
+    <span><span class="dot" style="background:var(--s1)"></span>CPU load</span>
+    <span><span class="dot" style="background:var(--s2)"></span>Memory used</span>
+    <span><span class="dot" style="background:var(--s3)"></span>Temperature</span>
+  </div>
+  <div class="chart-wrap"><svg id="healthChart" height="230"></svg><div class="tip" id="healthTip"></div></div>
+  <div id="healthTable" hidden class="scroll" style="margin-top:10px"></div>
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <h2>Anomaly score timeline</h2>
+    <div class="cap">Live ONNX inference score reported by each node; bands mark the suspicious / critical thresholds</div>
+    <div class="legend" id="scoreLegend"></div>
+    <div class="cap" id="scoreNote"></div>
+    <div class="chart-wrap"><svg id="scoreChart" height="230"></svg><div class="tip" id="scoreTip"></div></div>
+    <div id="scoreTable" hidden class="scroll" style="margin-top:10px"></div>
+  </div>
+  <div class="card">
+    <h2>Inference results by node</h2>
+    <div class="cap">Cumulative classifications since each agent started — icon + label, never color alone</div>
+    <div class="chart-wrap"><svg id="sevChart" height="230"></svg><div class="tip" id="sevTip"></div></div>
+    <div id="sevTable" hidden class="scroll" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Mission log</h2>
+  <div class="cap">Inference anomalies, cluster summaries, model updates, rollbacks, role changes and rejections (Algorithm XIV step 13)</div>
+  <div class="filters" style="margin-bottom:8px">
+    <input id="logSearch" placeholder="filter text…" oninput="renderLog()" style="min-width:200px">
+    <button class="on" data-sev="all" onclick="setSev(this)">All</button>
+    <button data-sev="critical" onclick="setSev(this)">⛔ Critical</button>
+    <button data-sev="warning" onclick="setSev(this)">⚠ Warning</button>
+    <button data-sev="info" onclick="setSev(this)">ℹ Info</button>
+    <span class="muted" id="logCount"></span>
+  </div>
+  <div class="scroll">
+    <table><thead><tr><th>Time</th><th>Severity</th><th>Kind</th><th>Node</th><th>Detail</th></tr></thead>
+    <tbody id="logBody"></tbody></table>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[<>&]/g, c => ({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]));
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+let DATA = {telemetry:{}, scores:{}, counts:{}, log:[], nodes:[], totals:{}, models:{}};
+let live = true, tables = false, sevFilter = "all";
+const SEV = {critical: ["⛔","--critical"], warning: ["⚠","--warning"], info: ["ℹ","--muted"]};
+
+/* ---------- data ---------- */
+async function refresh() {
+  const node = $("nodeSel").value;
+  const range = +$("rangeSel").value;
+  const since = range ? (Date.now()/1000 - range) : 0;
+  const q = new URLSearchParams({since: since.toFixed(1)});
+  if (node) q.set("node", node);
+  try { DATA = await (await fetch("/api/history?" + q)).json(); } catch { return; }
+  syncNodeOptions();
+  renderTiles(); drawHealth(); drawScores(); drawSeverity(); renderLog();
+}
+function syncNodeOptions() {
+  const sel = $("nodeSel"), have = new Set([...sel.options].map(o => o.value));
+  for (const n of DATA.nodes || []) if (!have.has(n.node_id)) {
+    const o = document.createElement("option");
+    o.value = o.textContent = n.node_id; sel.appendChild(o);
+  }
+}
+function renderTiles() {
+  const t = DATA.totals || {};
+  $("tNormal").textContent = t.NORMAL || 0;
+  $("tSusp").textContent = t.SUSPICIOUS || 0;
+  $("tCrit").textContent = t.CRITICAL || 0;
+  const nodes = DATA.nodes || [];
+  $("tNodes").textContent = Object.keys(DATA.telemetry || {}).filter(k => DATA.telemetry[k].length).length;
+  $("tOnline").textContent = nodes.filter(n => n.online).length + " online of " + nodes.length;
+  $("tModel").textContent = (DATA.models && DATA.models.active) || "–";
+  $("tModelHint").textContent = ((DATA.models && DATA.models.models) || []).length + " version(s) in registry";
+  const up = DATA.uptime_s || 0;
+  $("uptime").textContent = `session ${Math.floor(up/60)}m ${Math.round(up%60)}s`;
+}
+
+/* ---------- chart helpers ---------- */
+function frame(svg, h, pad) {
+  const w = svg.clientWidth || svg.parentNode.clientWidth || 600;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.innerHTML = "";
+  return {w, h, ...pad};
+}
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, parent) {
+  const n = document.createElementNS(NS, tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  parent.appendChild(n); return n;
+}
+function axes(svg, g, yTicks, xLabels) {
+  for (const {v, label} of yTicks) {
+    el("line", {x1: g.l, x2: g.w - g.r, y1: v, y2: v, stroke: css("--grid"), "stroke-width": 1}, svg);
+    el("text", {x: g.l - 7, y: v + 4, "text-anchor": "end", "font-size": 10.5,
+                fill: css("--muted")}, svg).textContent = label;
+  }
+  el("line", {x1: g.l, x2: g.w - g.r, y1: g.h - g.b, y2: g.h - g.b,
+              stroke: css("--baseline"), "stroke-width": 1}, svg);
+  for (const {x, label} of xLabels)
+    el("text", {x, y: g.h - g.b + 15, "text-anchor": "middle", "font-size": 10.5,
+                fill: css("--muted")}, svg).textContent = label;
+}
+const hhmm = t => new Date(t*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+function showTip(tip, wrap, ev, html) {
+  tip.innerHTML = html; tip.style.opacity = 1;
+  const r = wrap.getBoundingClientRect();
+  let x = ev.clientX - r.left + 12, y = ev.clientY - r.top - 8;
+  if (x + tip.offsetWidth > r.width) x = ev.clientX - r.left - tip.offsetWidth - 12;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+
+/* ---------- chart 1: node health ---------- */
+function seriesForSelection() {
+  // one node → its own series; all nodes → fleet mean per timestamp bucket
+  const tel = DATA.telemetry || {}, node = $("nodeSel").value;
+  if (node) return (tel[node] || []).slice();
+  const buckets = new Map();
+  for (const k in tel) for (const p of tel[k]) {
+    const key = Math.round(p.t / 5) * 5;
+    const b = buckets.get(key) || {t: key, n: 0, cpu_load: 0, mem_used: 0, temp: 0};
+    b.n++; b.cpu_load += p.cpu_load || 0; b.mem_used += p.mem_used || 0; b.temp += p.temp || 0;
+    buckets.set(key, b);
+  }
+  return [...buckets.values()].sort((a,b) => a.t - b.t)
+    .map(b => ({t: b.t, cpu_load: b.cpu_load/b.n, mem_used: b.mem_used/b.n, temp: b.temp/b.n}));
+}
+function drawHealth() {
+  const svg = $("healthChart"), tip = $("healthTip"), wrap = svg.parentNode;
+  const g = frame(svg, 230, {l: 40, r: 58, t: 12, b: 24});
+  const pts = seriesForSelection();
+  $("healthCap").textContent = $("nodeSel").value
+    ? `${$("nodeSel").value} — CPU load, memory and SoC temperature, normalized 0–100%`
+    : "Fleet mean — CPU load, memory and SoC temperature, normalized 0–100%";
+  if (pts.length < 2) { el("text", {x: g.w/2, y: 110, "text-anchor": "middle",
+      "font-size": 12.5, fill: css("--muted")}, svg).textContent =
+      "Waiting for telemetry — start the swarm to populate this chart"; return; }
+  const t0 = pts[0].t, t1 = pts[pts.length-1].t || t0 + 1;
+  const X = t => g.l + (t - t0) / Math.max(t1 - t0, 1) * (g.w - g.l - g.r);
+  const Y = v => g.t + (1 - Math.max(0, Math.min(1, v))) * (g.h - g.t - g.b);
+  axes(svg, g, [0,.25,.5,.75,1].map(v => ({v: Y(v), label: Math.round(v*100)+"%"})),
+       [{x: X(t0), label: hhmm(t0)}, {x: X((t0+t1)/2), label: hhmm((t0+t1)/2)},
+        {x: X(t1), label: hhmm(t1)}]);
+  const series = [["cpu_load","--s1","CPU"], ["mem_used","--s2","Mem"], ["temp","--s3","Temp"]];
+  const last = pts[pts.length-1];
+  const labels = [];
+  for (const [key, colorVar, name] of series) {
+    const d = pts.map((p,i) => `${i ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p[key]||0).toFixed(1)}`).join("");
+    el("path", {d, fill: "none", stroke: css(colorVar), "stroke-width": 2,
+                "stroke-linejoin": "round", "stroke-linecap": "round"}, svg);
+    labels.push({y: Y(last[key]||0), text: `${name} ${Math.round((last[key]||0)*100)}%`});
+  }
+  // direct labels at the line ends (relief for the sub-3:1 light aqua),
+  // nudged apart so close-together series stay legible
+  labels.sort((a,b) => a.y - b.y);
+  for (let i = 1; i < labels.length; i++)
+    if (labels[i].y - labels[i-1].y < 13) labels[i].y = labels[i-1].y + 13;
+  // if the stack overflows the plot, slide the whole group up rather than
+  // clamping each label onto the same line
+  const overflow = labels[labels.length-1].y - (g.h - g.b);
+  if (overflow > 0) labels.forEach(L => L.y -= overflow);
+  for (const L of labels)
+    el("text", {x: g.w - g.r + 6, y: Math.max(L.y + 4, g.t + 8), "font-size": 11,
+                fill: css("--ink-2")}, svg).textContent = L.text;
+  // crosshair + tooltip
+  const cross = el("line", {y1: g.t, y2: g.h - g.b, stroke: css("--baseline"),
+                            "stroke-width": 1, opacity: 0}, svg);
+  const hit = el("rect", {x: g.l, y: g.t, width: g.w-g.l-g.r, height: g.h-g.t-g.b,
+                          fill: "transparent"}, svg);
+  hit.addEventListener("mousemove", ev => {
+    const r = svg.getBoundingClientRect();
+    const tx = t0 + (ev.clientX - r.left - g.l) / (g.w-g.l-g.r) * (t1-t0);
+    let p = pts[0]; for (const q of pts) if (Math.abs(q.t-tx) < Math.abs(p.t-tx)) p = q;
+    cross.setAttribute("x1", X(p.t)); cross.setAttribute("x2", X(p.t)); cross.setAttribute("opacity", 1);
+    showTip(tip, wrap, ev, `<b>${hhmm(p.t)}</b><br>` + series.map(([k,c,n]) =>
+      `<span style="color:${css(c)}">■</span> ${n} ${Math.round((p[k]||0)*100)}%`).join("<br>"));
+  });
+  hit.addEventListener("mouseleave", () => { tip.style.opacity = 0; cross.setAttribute("opacity", 0); });
+  if (tables) $("healthTable").innerHTML = tableOf(
+    ["Time","CPU","Mem","Temp"],
+    pts.slice(-60).reverse().map(p => [hhmm(p.t), pct(p.cpu_load), pct(p.mem_used), pct(p.temp)]));
+}
+const pct = v => Math.round((v||0)*100) + "%";
+
+/* ---------- chart 2: anomaly scores ---------- */
+function drawScores() {
+  const svg = $("scoreChart"), tip = $("scoreTip"), wrap = svg.parentNode;
+  const g = frame(svg, 230, {l: 36, r: 14, t: 12, b: 24});
+  $("scoreLegend").innerHTML = ""; $("scoreNote").textContent = "";
+  const node = $("nodeSel").value;
+  // one line PER NODE — never connect points across different nodes.
+  // At most 3 lines (the validated all-pairs cap); busiest nodes win.
+  let byNode = Object.entries(DATA.scores || {})
+    .filter(([k, v]) => v.length && (!node || k === node))
+    .map(([k, v]) => ({node: k, pts: v.slice().sort((a,b) => a.t - b.t)}));
+  byNode.sort((a, b) => Math.max(...b.pts.map(p => p.score)) -
+                        Math.max(...a.pts.map(p => p.score)));
+  const hidden = Math.max(0, byNode.length - 3);
+  byNode = byNode.slice(0, 3);
+  const pts = byNode.flatMap(s => s.pts.map(p => ({...p, node: s.node})));
+  if (!pts.length) { el("text", {x: g.w/2, y: 110, "text-anchor": "middle", "font-size": 12.5,
+      fill: css("--muted")}, svg).textContent = "No inference results yet"; return; }
+  $("scoreNote").textContent = hidden
+    ? `Showing the ${byNode.length} most anomalous nodes — ${hidden} more hidden; pick a node above to focus.`
+    : "";
+  const t0 = Math.min(...pts.map(p => p.t)), t1 = Math.max(...pts.map(p => p.t)) || t0 + 1;
+  const X = t => g.l + (t - t0) / Math.max(t1 - t0, 1) * (g.w - g.l - g.r);
+  const Y = v => g.t + (1 - Math.max(0, Math.min(1, v))) * (g.h - g.t - g.b);
+  const th = ((DATA.models.models || []).find(m => m.version === DATA.models.active) || {})
+             .thresholds || {suspicious: .6, critical: .85};
+  // threshold bands (recessive washes, labelled)
+  el("rect", {x: g.l, y: Y(1), width: g.w-g.l-g.r, height: Y(th.critical)-Y(1),
+              fill: css("--critical"), opacity: .10}, svg);
+  el("rect", {x: g.l, y: Y(th.critical), width: g.w-g.l-g.r, height: Y(th.suspicious)-Y(th.critical),
+              fill: css("--warning"), opacity: .10}, svg);
+  axes(svg, g, [0,.25,.5,.75,1].map(v => ({v: Y(v), label: v.toFixed(2)})),
+       [{x: X(t0), label: hhmm(t0)}, {x: X(t1), label: hhmm(t1)}]);
+  // halo behind each threshold label so it stays legible where lines cross it
+  for (const [lvl, txt] of [[th.critical, `⛔ critical ≥ ${th.critical}`],
+                            [th.suspicious, `⚠ suspicious ≥ ${th.suspicious}`]]) {
+    const w = txt.length * 5.4 + 8;
+    el("rect", {x: g.w-g.r-4-w, y: Y(lvl)-14, width: w, height: 14, rx: 3,
+                fill: css("--surface"), opacity: .85}, svg);
+    el("text", {x: g.w-g.r-8, y: Y(lvl)-4, "text-anchor": "end", "font-size": 10,
+                fill: css("--ink-2")}, svg).textContent = txt;
+  }
+  const slots = ["--s1", "--s2", "--s3"];
+  const legend = [];
+  byNode.forEach((s, i) => {
+    const d = s.pts.map((p, j) => `${j ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p.score).toFixed(1)}`).join("");
+    el("path", {d, fill: "none", stroke: css(slots[i]), "stroke-width": 2,
+                "stroke-linejoin": "round", "stroke-linecap": "round"}, svg);
+    legend.push(`<span><span class="dot" style="background:${css(slots[i])}"></span>${esc(s.node)}</span>`);
+  });
+  $("scoreLegend").innerHTML = legend.join("");
+  // severity dots on top: status color + 2px surface ring so overlaps stay separable
+  for (const p of pts.slice(-240)) {
+    if (p.label === "NORMAL") continue;
+    const c = p.label === "CRITICAL" ? "--critical" : "--warning";
+    const dot = el("circle", {cx: X(p.t), cy: Y(p.score), r: 4.5,
+      fill: css(c), stroke: css("--surface"), "stroke-width": 2}, svg);
+    dot.addEventListener("mousemove", ev => showTip(tip, wrap, ev,
+      `<b>${esc(p.node)}</b> · ${hhmm(p.t)}<br>${p.label === "CRITICAL" ? "⛔" : "⚠"} ` +
+      `${p.label} — score ${p.score.toFixed(3)}`));
+    dot.addEventListener("mouseleave", () => tip.style.opacity = 0);
+  }
+  if (tables) $("scoreTable").innerHTML = tableOf(["Time","Node","Label","Score"],
+    pts.slice(-60).reverse().map(p => [hhmm(p.t), p.node, p.label, p.score.toFixed(3)]));
+}
+
+/* ---------- chart 3: severity per node ---------- */
+function drawSeverity() {
+  const svg = $("sevChart"), tip = $("sevTip"), wrap = svg.parentNode;
+  const g = frame(svg, 230, {l: 96, r: 46, t: 8, b: 22});
+  const counts = DATA.counts || {};
+  const rows = Object.entries(counts)
+    .map(([n,c]) => ({n, ...c, total: (c.NORMAL||0)+(c.SUSPICIOUS||0)+(c.CRITICAL||0)}))
+    .filter(r => r.total).sort((a,b) => b.total - a.total).slice(0, 8);
+  if (!rows.length) { el("text", {x: g.w/2, y: 110, "text-anchor": "middle", "font-size": 12.5,
+      fill: css("--muted")}, svg).textContent = "No packets yet"; return; }
+  const max = Math.max(...rows.map(r => r.total));
+  const bh = Math.min(26, (g.h - g.t - g.b) / rows.length - 8);
+  const W = g.w - g.l - g.r;
+  rows.forEach((r, i) => {
+    const y = g.t + i * ((g.h - g.t - g.b) / rows.length);
+    el("text", {x: g.l - 8, y: y + bh/2 + 4, "text-anchor": "end", "font-size": 11.5,
+                fill: css("--ink-2")}, svg).textContent = r.n;
+    let x = g.l;
+    for (const [key, colorVar, icon] of [["NORMAL","--good","✔"], ["SUSPICIOUS","--warning","⚠"],
+                                          ["CRITICAL","--critical","⛔"]]) {
+      const v = r[key] || 0; if (!v) continue;
+      const w = Math.max(2, v / max * W - 2);   // 2px surface gap between segments
+      const seg = el("rect", {x, y, width: w, height: bh, rx: 3, fill: css(colorVar)}, svg);
+      seg.addEventListener("mousemove", ev => showTip(tip, wrap, ev,
+        `<b>${r.n}</b><br>${icon} ${key}: ${v} packet(s)`));
+      seg.addEventListener("mouseleave", () => tip.style.opacity = 0);
+      x += w + 2;
+    }
+    el("text", {x: x + 6, y: y + bh/2 + 4, "font-size": 11, fill: css("--ink-2")}, svg)
+      .textContent = r.total;
+  });
+  if (tables) $("sevTable").innerHTML = tableOf(["Node","✔ Normal","⚠ Suspicious","⛔ Critical","Total"],
+    rows.map(r => [r.n, r.NORMAL||0, r.SUSPICIOUS||0, r.CRITICAL||0, r.total]));
+}
+function tableOf(head, rows) {
+  return `<table><thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>` +
+    rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("") +
+    `</tbody></table>`;
+}
+
+/* ---------- mission log ---------- */
+function renderLog() {
+  const q = $("logSearch").value.toLowerCase();
+  const node = $("nodeSel").value;
+  const rows = (DATA.log || []).filter(e =>
+    (sevFilter === "all" || e.severity === sevFilter) &&
+    (!node || e.node === node) &&
+    (!q || (e.kind + e.node + e.detail).toLowerCase().includes(q))).reverse();
+  $("logCount").textContent = `${rows.length} entr${rows.length === 1 ? "y" : "ies"}`;
+  $("logBody").innerHTML = rows.slice(0, 300).map(e => {
+    const [icon, colorVar] = SEV[e.severity] || SEV.info;
+    return `<tr><td class="mono muted">${hhmm(e.t)}</td>
+      <td><span class="sev" style="color:${css(colorVar)}">${icon} ${e.severity}</span></td>
+      <td class="mono">${esc(e.kind)}</td><td>${esc(e.node)}</td>
+      <td>${esc(e.detail)}</td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="muted" style="padding:12px">No log entries match.</td></tr>`;
+}
+function setSev(btn) {
+  document.querySelectorAll("[data-sev]").forEach(b => b.classList.remove("on"));
+  btn.classList.add("on"); sevFilter = btn.dataset.sev; renderLog();
+}
+function toggleTables() {
+  tables = !tables;
+  $("tblBtn").classList.toggle("on", tables);
+  ["healthTable","scoreTable","sevTable"].forEach(id => $(id).hidden = !tables);
+  refresh();
+}
+function toggleLive() {
+  live = !live;
+  $("liveBtn").classList.toggle("on", live);
+  $("liveBtn").textContent = live ? "⏸ Pause live" : "▶ Resume live";
+}
+
+/* ---------- boot ---------- */
+refresh();
+setInterval(() => { if (live) refresh(); }, 3000);
+addEventListener("resize", () => { drawHealth(); drawScores(); drawSeverity(); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", refresh);
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+.sim_swarm/
+data/
+control_center/data/
+models/*.onnx
+models/manifest.json
+Task.md
