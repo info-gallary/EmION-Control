@@ -253,7 +253,9 @@
           <h3>Available nodes</h3>
           <div class="nodes" id="nodeList"></div>
           <div class="addbox">
-            <h3>Add a satellite</h3>
+            <div style="display:flex;align-items:center;gap:8px"><h3 style="margin:0">Add a satellite</h3><span class="spacer"></span>
+              <button class="btn sm pi" id="scanBtn" onclick="scanHotspot()" title="find Raspberry Pis on the hotspot (SSH / agent ports)">🔍 Scan hotspot</button></div>
+            <div class="links pi" id="scanList" style="margin:8px 0 2px"></div>
             <div class="chips" id="kindChips" style="display:inline-flex">
               <button class="chip on" data-k="pi">🍓 Raspberry Pi 5</button>
               <button class="chip" data-k="virtual" title="runs the same agent (EmAD + DTN) as a process on this GS">💻 Virtual (on GS)</button></div>
@@ -814,6 +816,23 @@ $("nodeList").addEventListener("click", async ev => {
     setKind("pi"); $("aId").value = id; $("aHost").value = f.host || ""; $("aUser").value = f.ssh_user && f.ssh_user !== "-" ? f.ssh_user : "moss";
     $("aDeploy").checked = true; $("aPw").focus(); $("addMsg").textContent = `Enter the SSH password of ${id} (${f.host}) and press Add: the agent is (re)deployed.`;
   }
+});
+async function scanHotspot() {
+  $("scanBtn").disabled = true; $("scanList").innerHTML = '<span class="muted">scanning the hotspot subnet…</span>';
+  try {
+    const r = await api("/api/scan", {});
+    const hosts = Object.fromEntries(Object.entries(FLEET).map(([id, f]) => [f.host, id]));
+    $("scanList").innerHTML = (r.found || []).map(h => {
+      const id = hosts[h.host], agent = (h.open_ports || []).includes(8800);
+      return `<button class="btn sm" data-host="${esc(h.host)}" title="${esc(h.hostname || "")}">${id ? "✔ " + esc(id) + " · " : "🍓 "}${esc(h.host)}${agent ? " · agent running" : ""}</button>`;
+    }).join("") || `<span class="muted">no Pi found on ${esc(r.subnet)}: is it on the hotspot with SSH enabled?</span>`;
+  } finally { $("scanBtn").disabled = false; }
+}
+$("scanList").addEventListener("click", ev => {
+  const b = ev.target.closest("[data-host]"); if (!b) return;
+  const host = b.dataset.host, id = Object.keys(FLEET).find(k => FLEET[k].host === host);
+  $("aHost").value = host; if (id) $("aId").value = id; $("aPw").focus();
+  $("addMsg").textContent = `${host} selected${id ? " (" + id + ")" : ""}: enter its SSH password and press Add.`;
 });
 function setKind(k) {
   ADDKIND = k; document.querySelectorAll("#kindChips .chip").forEach(c => c.classList.toggle("on", c.dataset.k === k));

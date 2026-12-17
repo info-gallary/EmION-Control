@@ -8,7 +8,18 @@ The laptop is the **Ground Station (GS)**. Each Raspberry Pi 5 is one **satellit
 More satellites can be added live: further Pis, or *virtual satellites* that run the same agent
 on the GS. The GUI opens on the GS only.
 
-## Start
+## Fresh setup (any laptop)
+
+1. Clone: `git clone -b gs-s1-s2-demo https://github.com/info-gallary/EmION-Control.git GS`.
+2. Run `EmION_GS.bat`. On first start it installs the bundled models (`control_center/bundled_models/`)
+   and creates a new swarm key in `data/`.
+3. In Mission Control: **Add a satellite → 🔍 Scan hotspot**, pick each Pi, enter its SSH
+   password, then **Add**. The agent, EmAD model, ESA replay, venv and autostart are installed
+   over SSH.
+4. A Pi that was set up by an earlier GS (a different swarm key) shows as offline or rejected
+   until you deploy it again from this GUI (⤓ deploy). The deploy also sends the new key.
+
+## Start (bundle already set up for S1 / S2)
 
 1. Laptop: turn on the Mobile Hotspot (the Pis join it automatically).
 2. Double-click `Downloads\EmION\GS\EmION_GS.bat`. The first run creates `.venv-gs`, installs the

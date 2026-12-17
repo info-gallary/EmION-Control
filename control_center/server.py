@@ -21,6 +21,10 @@ import concurrent.futures
 import ipaddress
 import os
 
+from . import bootstrap
+_BOOT = bootstrap.ensure_models()   # fresh clone: install bundled EmRL/EmAD models
+if _BOOT:
+    print("  First start: installed", ", ".join(_BOOT))
 from . import discovery, models_registry, security, sshops, virtual_nodes
 from .emrl_router import ROUTER, GS_ID
 from .fleet import Fleet, ROLES

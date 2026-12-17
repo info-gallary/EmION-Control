@@ -8,3 +8,4 @@ control_center/data/
 models/*.onnx
 models/manifest.json
 Task.md
+.venv-gs/

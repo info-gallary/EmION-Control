@@ -16,6 +16,58 @@ station** — the control center is pure Python + a browser GUI. The Raspberry P
 agent is a **single stdlib-only Python file** (no `pip install` needed on the Pi;
 `onnxruntime` is optional for real ONNX inference).
 
+## ▶ Satellite-constellation testbed: clone and go
+
+The laptop is the **Ground Station**. Every Raspberry Pi 5 is one **satellite**.
+
+**One-time prerequisites**
+* **Laptop:** Windows 10/11 with Python 3.10+ (or `uv`), internet for the first start, and the
+  Mobile Hotspot on.
+* **Each Pi:** Raspberry Pi OS with SSH enabled (user + password, e.g. `moss`), joined to the
+  laptop's hotspot.
+  * The first deploy installs `onnxruntime` + `numpy` on the Pi, so the hotspot needs internet
+    once.
+  * Without it the agent still runs, but with the heuristic scorer instead of EmAD.
+
+**Run the demo**
+1. Get the code onto the laptop, e.g. into `Downloads\EmION\GS`:
+
+       git clone -b gs-s1-s2-demo https://github.com/info-gallary/EmION-Control.git GS
+
+2. Double-click `GS\EmION_GS.bat`. The first run:
+   * creates `.venv-gs` and installs the requirements;
+   * opens TCP 8000 and 8801-8830 in the firewall (one UAC prompt);
+   * installs the bundled EmRL / EmAD models.
+
+   Mission Control then opens at http://127.0.0.1:8000/. The GUI is served to this machine only.
+3. **Constellation builder → Add a satellite → 🔍 Scan hotspot.** Click a Pi, keep the id it
+   suggests (S1, S2, …), type its SSH password and press **Add**. The GS:
+   * copies the agent, EmAD model and ESA replay;
+   * creates the Pi's venv and installs autostart;
+   * starts the agent.
+
+   The Pi appears ONLINE and starts flying the next Iridium-NEXT orbit. Repeat for every Pi.
+   **Virtual (on GS)** adds satellites without hardware.
+4. **Form the constellation:**
+   * Choose a topology preset (Line / Ring / Star / Mesh), click two satellites to link them, or
+     load or import an EmION scenario XML.
+   * Choose how ISLs get contacts: SGP4 geometry or Scheduled.
+5. **Show the models:** use the Demo script buttons:
+   * pass and DTN dump;
+   * EmAD anomaly on a satellite;
+   * jam a ground link, so EmRL relays over the ISLs;
+   * Direct baseline;
+   * AACR avoiding a suspect relay.
+
+   The map, contact plan, topology graph, EmRL panel and mission feed show it live.
+
+Runbook, what is real and what is emulated, and the full demo script:
+[docs/DEMO_GS_S1_S2.md](docs/DEMO_GS_S1_S2.md).
+
+Project guide: **Pimal Khanpara** · **DRDO-funded project** with **Nirma University**.
+
+---
+
 ---
 
 ## 1. What you get
