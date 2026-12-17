@@ -7,6 +7,14 @@ A hardware testbed that simulates a **satellite constellation network** with Ras
 * You add satellites live, design the constellation topology, and watch DTN traffic move over real
   contact windows.
 
+## Demo video (2 min)
+
+[![EmION demo video: click to play](docs/demo/EmION_demo_poster.jpg)](docs/demo/EmION_demo_2min.mp4)
+
+A two-minute walkthrough recorded on the Ground Station with two Raspberry Pi 5 satellites (S1, S2):
+what EmION, EmAD and EmRL do here, how to start, and the five demo steps plus the constellation
+builder. Click the image to open [docs/demo/EmION_demo_2min.mp4](docs/demo/EmION_demo_2min.mp4).
+
 The testbed runs three projects together:
 
 | project | role in the testbed |
