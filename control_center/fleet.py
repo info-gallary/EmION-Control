@@ -39,6 +39,8 @@ class Node:
     telemetry: dict = field(default_factory=dict)
     deployed: bool = False
     notes: str = ""
+    route: dict = field(default_factory=dict)   # EmRL next hop + stats (heartbeat)
+    emad: dict = field(default_factory=dict)    # EmAD model / ESA replay status
 
     @property
     def online(self) -> bool:

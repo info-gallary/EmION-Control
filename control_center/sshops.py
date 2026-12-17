@@ -17,10 +17,19 @@ try:
 except ImportError:  # sim-only installs can run without paramiko
     paramiko = None
 
-from .paths import agent_source
+from .paths import agent_source, MODELS_DIR
 
 AGENT_SRC = agent_source()
-REMOTE_DIR = "~/emion_agent"
+# Demo layout: every Pi keeps its agent in ~/Downloads/EmION/<node_id>
+# (S1, S2, ...), mirroring the laptop's Downloads/EmION/GS.
+REMOTE_BASE = "Downloads/EmION"
+REPLAY_SRC = MODELS_DIR / "emad_replay.npz"   # real ESA telemetry for EmAD replay
+# "[a]gent.py" so pkill/pgrep never match the remote shell running the command
+AGENT_PATTERN = "Downloads/EmION/[^ ]*/[a]gent.py"
+
+
+def remote_dir_for(home: str, node_id: str) -> str:
+    return f"{home}/{REMOTE_BASE}/{node_id}"
 
 # uploaded next to agent.py so boot-persistence is one command on the Pi:
 #   sudo cp ~/emion_agent/emion-agent.service /etc/systemd/system/ \
@@ -34,7 +43,7 @@ Wants=network-online.target
 Type=simple
 User={user}
 WorkingDirectory={remote_dir}
-ExecStart=/usr/bin/python3 {remote_dir}/agent.py
+ExecStart={remote_dir}/.venv/bin/python {remote_dir}/agent.py
 Restart=always
 RestartSec=5
 
@@ -91,17 +100,20 @@ def test_connection(host: str, user: str, port: int, password: str | None = None
 
 def deploy_agent(host: str, user: str, port: int, config: dict,
                  password: str | None = None) -> dict:
-    """Upload agent.py + per-node config.json and (re)start the agent.
+    """Upload agent.py + config.json (+ ESA replay data) and (re)start the agent.
 
-    The agent is pure Python 3 stdlib, so no pip install is needed on the Pi.
+    Creates a venv with onnxruntime + numpy on first deploy (needs internet on
+    the Pi, e.g. through the laptop hotspot) so EmAD runs as real ONNX
+    inference. If that fails the agent still runs on stdlib python3 with the
+    heuristic scorer.
     """
     cli = _client(host, user, port, password)
     try:
-        # resolve home dir for sftp paths
         _, stdout, _ = cli.exec_command("echo $HOME")
         home = stdout.read().decode().strip() or f"/home/{user}"
-        remote_dir = f"{home}/emion_agent"
-        cli.exec_command(f"mkdir -p {remote_dir}/models")
+        remote_dir = remote_dir_for(home, config["node_id"])
+        _, stdout, _ = cli.exec_command(f"mkdir -p {remote_dir}/models && echo ok")
+        stdout.read()
 
         sftp = cli.open_sftp()
         sftp.put(str(AGENT_SRC), f"{remote_dir}/agent.py")
@@ -110,31 +122,49 @@ def deploy_agent(host: str, user: str, port: int, config: dict,
         sftp.putfo(io.BytesIO(SERVICE_TEMPLATE.format(
             user=user, remote_dir=remote_dir).encode()),
             f"{remote_dir}/emion-agent.service")
+        replay = "no replay file on GS"
+        if REPLAY_SRC.exists():
+            sftp.put(str(REPLAY_SRC), f"{remote_dir}/emad_replay.npz")
+            replay = "ESA replay uploaded"
         sftp.close()
 
+        venv_cmd = (
+            f"cd {remote_dir} && if ! .venv/bin/python -c 'import onnxruntime, numpy' "
+            f"2>/dev/null; then python3 -m venv --system-site-packages .venv && "
+            f".venv/bin/pip install -q onnxruntime numpy && echo VENV_READY "
+            f"|| echo VENV_FAILED; else echo VENV_OK; fi")
+        _, stdout, stderr = cli.exec_command(venv_cmd, timeout=900)
+        venv_out = (stdout.read().decode() + stderr.read().decode()).strip()
+        py = ".venv/bin/python" if ("VENV_OK" in venv_out or "VENV_READY" in venv_out) \
+            else "python3"
+
         # restart agent detached; log to agent.log
-        cmd = (f"pkill -f 'python3 {remote_dir}/agent.py' 2>/dev/null; sleep 1; "
-               f"cd {remote_dir} && nohup python3 agent.py > agent.log 2>&1 & "
-               f"sleep 1 && pgrep -f 'python3 {remote_dir}/agent.py' >/dev/null "
-               f"&& echo STARTED || echo FAILED")
+        cmd = (f"pkill -f '{AGENT_PATTERN}' 2>/dev/null; sleep 1; cd {remote_dir} && "
+               f"(nohup {py} {remote_dir}/agent.py > agent.log 2>&1 < /dev/null &) ; "
+               f"sleep 3 && pgrep -f '{remote_dir}/[a]gent.py' >/dev/null "
+               f"&& echo STARTED || (echo FAILED; tail -n 20 agent.log)")
         _, stdout, stderr = cli.exec_command(cmd, timeout=30)
         out = stdout.read().decode() + stderr.read().decode()
         started = "STARTED" in out
-        return {"ok": started, "detail": out.strip(), "remote_dir": remote_dir}
+        venv_note = venv_out.splitlines()[-1] if venv_out else ""
+        return {"ok": started,
+                "detail": f"{out.strip()} · {remote_dir} · {replay} · {venv_note}",
+                "remote_dir": remote_dir}
     finally:
         cli.close()
 
 
 def stop_agent(host: str, user: str, port: int, password: str | None = None) -> dict:
     res = run_command(host, user, port,
-                      "pkill -f 'python3 .*emion_agent/agent.py' && echo STOPPED || echo NOT_RUNNING",
+                      f"pkill -f '{AGENT_PATTERN}' && echo STOPPED || echo NOT_RUNNING",
                       password)
     return {"ok": True, "detail": res["stdout"].strip()}
 
 
 def fetch_agent_log(host: str, user: str, port: int, password: str | None = None,
                     lines: int = 100) -> str:
-    res = run_command(host, user, port, f"tail -n {lines} ~/emion_agent/agent.log 2>/dev/null",
+    res = run_command(host, user, port,
+                      f"tail -n {lines} ~/{REMOTE_BASE}/*/agent.log 2>/dev/null",
                       password)
     return res["stdout"]
 

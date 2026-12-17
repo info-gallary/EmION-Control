@@ -16,6 +16,13 @@ and Topology-Aware Inference):
              rollback copy, test inference before activation
   step 13  : event logging + heartbeats to the Ground Authority
 
+EmAD integration: when models/active.onnx is an EmAD window model (input
+[1, F, W], metadata emad_*) and emad_replay.npz is present, the agent replays
+real ESA mission telemetry through it (the Pi acts as the spacecraft OBC).
+EmRL integration: the Ground Station pushes a "routing" config computed by
+the EmRL policy; packets then follow that route (direct to GS, relayed via a
+peer Pi through /relay, or held for store-carry-forward).
+
 Roles (set in config.json, changeable live from the control center):
   NODE | CLUSTER_HEAD_PRIMARY | CLUSTER_HEAD_BACKUP
 """
@@ -42,6 +49,7 @@ MODELS_DIR = BASE_DIR / "models"
 ACTIVE_MODEL = MODELS_DIR / "active.onnx"
 BACKUP_MODEL = MODELS_DIR / "previous.onnx"
 MODEL_META = MODELS_DIR / "active_meta.json"
+REPLAY_FILE = BASE_DIR / "emad_replay.npz"
 
 try:
     import onnxruntime as ort
@@ -65,6 +73,7 @@ DEFAULT_CONFIG = {
     "heartbeat_interval_s": 5.0,
     "contact_plan": {"always_on": True, "period_s": 60, "window_s": 20},
     "simulate": False,
+    "routing": None,          # pushed by the GS EmRL router
 }
 
 
@@ -136,6 +145,7 @@ _sim_state = {"anomaly_until": 0.0, "auth_fail": 0}
 
 def inject_anomaly(seconds=30):
     _sim_state["anomaly_until"] = time.time() + seconds
+    REPLAY.inject(seconds)
 
 
 def collect_telemetry():
@@ -202,6 +212,7 @@ def local_ip():
 
 
 FEATURE_ORDER = ["cpu_load", "mem_used", "temp", "disk_used", "net_err", "auth_fail"]
+EMAD_EVIDENCE = ["emad_class", "emad_conf", "esa_true", "esa_row"]
 
 
 # --------------------------------------------------------------------------
@@ -210,12 +221,66 @@ FEATURE_ORDER = ["cpu_load", "mem_used", "temp", "disk_used", "net_err", "auth_f
 
 _ort_session = None
 _model_version = "-"
+_model_info = {}     # EmAD metadata read from the ONNX model (classes, window)
+
+
+class MissionReplay:
+    """Replays real ESA mission telemetry (EmAD preprocessed features).
+
+    emad_replay.npz holds X [T, F] (float16), y [T] (true ESA labels),
+    nominal_ends / anomaly_ends (window end rows usable for nominal replay and
+    for injected anomalies) and class_names. Each telemetry tick advances the
+    cursor; inject() switches to the anomaly track for N seconds.
+    """
+
+    def __init__(self):
+        self.ok = False
+        self.err = ""
+        try:
+            import numpy
+            d = numpy.load(REPLAY_FILE, allow_pickle=False)
+            self.X = d["X"].astype(numpy.float32)
+            self.y = d["y"].astype(int)
+            self.nominal = [int(v) for v in d["nominal_ends"]]
+            self.anomaly = [int(v) for v in d["anomaly_ends"]]
+            self.names = [str(v) for v in d["class_names"]]
+            self.window = int(d["window"])
+            self.step = int(d["step"]) if "step" in d else 3
+            seed = sum(ord(c) for c in CFG.get("node_id", "x"))
+            self.ni = (seed * 37) % len(self.nominal)   # nodes start at different rows
+            self.ai = 0
+            self.anomaly_until = 0.0
+            self.ok = True
+        except FileNotFoundError:
+            self.err = "no emad_replay.npz"
+        except Exception as e:  # numpy missing or bad file
+            self.err = str(e)
+
+    def inject(self, seconds):
+        if self.ok:
+            self.anomaly_until = time.time() + seconds
+            self.ai = 0
+
+    def next_window(self):
+        """Return (window [1, F, W] float32, end_row, true_label)."""
+        if time.time() < self.anomaly_until:
+            end = self.anomaly[self.ai % len(self.anomaly)]
+            self.ai += self.step
+        else:
+            end = self.nominal[self.ni % len(self.nominal)]
+            self.ni += self.step
+        w = self.X[end - self.window + 1:end + 1].T[None, :, :]
+        return w, end, int(self.y[end])
+
+
+REPLAY = MissionReplay() if REPLAY_FILE.exists() else None
 
 
 def load_model():
-    global _ort_session, _model_version
+    global _ort_session, _model_version, _model_info
     _ort_session = None
     _model_version = "-"
+    _model_info = {}
     if MODEL_META.exists():
         try:
             _model_version = json.loads(MODEL_META.read_text()).get("version", "-")
@@ -225,17 +290,70 @@ def load_model():
         try:
             _ort_session = ort.InferenceSession(str(ACTIVE_MODEL),
                                                 providers=["CPUExecutionProvider"])
-            log(f"ONNX model {_model_version} loaded")
+            _model_info = model_info(_ort_session)
+            log(f"ONNX model {_model_version} loaded "
+                f"({_model_info.get('name', 'generic')}, input {_model_info.get('shape')})")
         except Exception as e:
             log(f"ONNX load failed ({e}); using heuristic scorer")
 
 
-def run_inference(feats, session=None):
-    """Return (score 0..1, label). Uses ONNX when available, else heuristic."""
+def model_info(session):
+    inp = session.get_inputs()[0]
+    info = {"shape": inp.shape}
+    try:
+        meta = session.get_modelmeta().custom_metadata_map
+    except Exception:
+        meta = {}
+    if meta.get("emad_classes"):
+        info.update(name=meta.get("emad_model", "EmAD"),
+                    classes=json.loads(meta["emad_classes"]),
+                    nominal=json.loads(meta.get("emad_nominal", "[0]")),
+                    window=int(meta.get("emad_window", 50)),
+                    n_features=int(meta.get("emad_n_features", 0)))
+    return info
+
+
+def _softmax(v):
+    m = max(v)
+    e = [pow(2.718281828, x - m) for x in v]
+    s = sum(e)
+    return [x / s for x in e]
+
+
+def run_inference(feats, session=None, info=None):
+    """Return (score 0..1, label). Uses ONNX when available, else heuristic.
+
+    EmAD window models consume a replayed ESA telemetry window; their class
+    probabilities become the anomaly score (1 - P(nominal classes)) and the
+    predicted / true ESA classes are added to `feats` as evidence.
+    """
     session = session if session is not None else _ort_session
+    info = info if info is not None else _model_info
     x = [float(feats.get(k, 0.0)) for k in FEATURE_ORDER]
     score = None
-    if session is not None:
+    if session is not None and info.get("classes"):
+        try:
+            import numpy
+            if REPLAY is not None and REPLAY.ok and not feats.get("_test"):
+                win, row, true_lbl = REPLAY.next_window()
+            else:  # test inference / no replay data: neutral window
+                win = numpy.zeros((1, info["n_features"], info["window"]), numpy.float32)
+                row, true_lbl = -1, -1
+            inp = session.get_inputs()[0]
+            logits = session.run(None, {inp.name: win.astype(numpy.float32)})[0][0]
+            probs = _softmax([float(v) for v in logits])
+            names = info["classes"]
+            pred = max(range(len(probs)), key=lambda i: probs[i])
+            score = 1.0 - sum(probs[i] for i in info["nominal"] if i < len(probs))
+            score = max(0.0, min(1.0, score))
+            feats["emad_class"] = names[pred] if pred < len(names) else str(pred)
+            feats["emad_conf"] = round(probs[pred], 4)
+            if true_lbl >= 0:
+                feats["esa_row"] = row
+                feats["esa_true"] = names[true_lbl] if true_lbl < len(names) else str(true_lbl)
+        except Exception as e:
+            log(f"EmAD inference error, heuristic fallback: {e}")
+    elif session is not None:
         try:
             import numpy  # onnxruntime ships numpy
             inp = session.get_inputs()[0]
@@ -288,7 +406,8 @@ def make_packet(feats, score, label):
         "prediction": label,
         "score": round(score, 4),
         "confidence": round(abs(score - 0.5) * 2, 4),
-        "evidence": {k: round(float(feats.get(k, 0)), 3) for k in FEATURE_ORDER},
+        "evidence": dict({k: round(float(feats.get(k, 0)), 3) for k in FEATURE_ORDER},
+                         **{k: feats[k] for k in EMAD_EVIDENCE if k in feats}),
         "model_version": _model_version,
     }
     return envelope("knowledge_packet", body)
@@ -319,8 +438,66 @@ def send_to_ground(path, obj):
         return False
 
 
+# ---- EmRL routing (pushed by the Ground Station) -------------------------
+
+RELAY_QUEUE = deque(maxlen=500)   # packets relayed for other nodes (DTN custody)
+ROUTE_STATS = {"direct": 0, "via_peer": 0, "held": 0, "relayed_for_peers": 0,
+               "dropped_jammed": 0}
+
+
+def emrl_routing():
+    r = CFG.get("routing")
+    return r if isinstance(r, dict) and r.get("route") is not None else None
+
+
+def link_jammed(a, b):
+    r = emrl_routing() or {}
+    key = "|".join(sorted((a, b)))
+    return bool((r.get("links") or {}).get(key, {}).get("jammed"))
+
+
+def deliver_via_route(pkt, routing):
+    """Forward along the GS-computed EmRL route. Returns a short description,
+    or None when the packet must be held (store-carry-forward)."""
+    if routing.get("next_hop") == "HOLD":
+        return None
+    me = CFG["node_id"]
+    for hop in routing.get("route", []):
+        addr = hop.get("addr")
+        if not addr:
+            continue
+        if addr == "ground":
+            if send_to_ground(f"/ingest/packet?hop={me}", pkt):
+                ROUTE_STATS["direct"] += 1
+                return "GS"
+        else:
+            try:
+                http_post(f"http://{addr}/relay", {"from": me, "pkt": pkt}, timeout=4)
+                ROUTE_STATS["via_peer"] += 1
+                return f"{hop.get('id')}->GS"
+            except Exception:
+                continue
+    return None
+
+
 def route_packet(pkt, label):
-    """Severity-based delivery per steps 5-7."""
+    """Severity-based delivery per steps 5-7 (EmRL route when pushed by GS)."""
+    routing = emrl_routing()
+    if routing:
+        if CFG["role"].startswith("CLUSTER_HEAD"):
+            CH.ingest(pkt)            # still fuse own packets into summaries
+        if label == "NORMAL":
+            STORE_QUEUE.append(pkt)   # bulk data waits for the contact window
+            return "queued"
+        res = deliver_via_route(pkt, routing)
+        if res is None:
+            STORE_QUEUE.append(pkt)
+            ROUTE_STATS["held"] += 1
+            return "held (EmRL)"
+        if label == "CRITICAL":
+            ROUTING_PENALTIES[pkt["body"]["source"]] = time.time() + 120
+        return res
+
     peers = CFG.get("peers", {})
     primary, backup = peers.get("primary"), peers.get("backup")
     neighbour = peers.get("neighbour")
@@ -357,7 +534,21 @@ def route_packet(pkt, label):
 
 def flush_queue():
     """Transmit stored NORMAL packets during a contact window (step 5/7)."""
+    # custody-transferred packets from peers go to the GS first
+    while RELAY_QUEUE:
+        if not send_to_ground(f"/ingest/packet?via={CFG['node_id']}", RELAY_QUEUE[0]):
+            break
+        RELAY_QUEUE.popleft()
     if not STORE_QUEUE or not in_contact_window():
+        return
+    routing = emrl_routing()
+    if routing:
+        sent = 0
+        while STORE_QUEUE and sent < 20:
+            if deliver_via_route(STORE_QUEUE[0], routing) is None:
+                break
+            STORE_QUEUE.popleft()
+            sent += 1
         return
     peers = CFG.get("peers", {})
     target = peers.get("primary") or peers.get("backup") or peers.get("neighbour")
@@ -452,7 +643,8 @@ def apply_model_update(manifest):
     if ort:  # test inference before activation
         try:
             test = ort.InferenceSession(str(tmp), providers=["CPUExecutionProvider"])
-            run_inference({k: 0.1 for k in FEATURE_ORDER}, session=test)
+            test_feats = dict({k: 0.1 for k in FEATURE_ORDER}, _test=1)
+            run_inference(test_feats, session=test, info=model_info(test))
         except Exception as e:
             tmp.unlink(missing_ok=True)
             return {"ok": False, "error": f"test inference failed: {e}"}
@@ -488,6 +680,9 @@ def rollback_model():
 # agent HTTP API (control center + peer nodes talk to this)
 # --------------------------------------------------------------------------
 
+_last_hop = [None]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # quiet
         pass
@@ -509,7 +704,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"node_id": CFG["node_id"], "role": CFG["role"],
                         "cluster": CFG["cluster"], "model_version": _model_version,
                         "queue": len(STORE_QUEUE), "onnx_runtime": ort is not None,
-                        "penalties": ROUTING_PENALTIES})
+                        "penalties": ROUTING_PENALTIES,
+                        "routing": CFG.get("routing"), "route_stats": ROUTE_STATS,
+                        "emad": {"model": _model_info.get("name"),
+                                 "replay": bool(REPLAY and REPLAY.ok),
+                                 "replay_error": REPLAY.err if REPLAY else "no file"}})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -523,6 +722,20 @@ class Handler(BaseHTTPRequestHandler):
             ok = CH.ingest(body)
             return self._json({"ok": ok})
 
+        if self.path == "/relay":             # EmRL: DTN relay toward the GS
+            pkt, src = body.get("pkt") or {}, str(body.get("from", ""))
+            if not check_envelope(pkt):
+                return self._json({"ok": False, "error": "bad signature"}, 403)
+            if link_jammed(src, CFG["node_id"]) and random.random() > 0.05:
+                ROUTE_STATS["dropped_jammed"] += 1   # emulated loss on jammed ISL
+                return self._json({"ok": True})
+            ROUTE_STATS["relayed_for_peers"] += 1
+            if CFG["role"].startswith("CLUSTER_HEAD"):
+                CH.ingest(pkt)
+            if not send_to_ground(f"/ingest/packet?via={CFG['node_id']}", pkt):
+                RELAY_QUEUE.append(pkt)      # custody: retry in flush_queue
+            return self._json({"ok": True})
+
         if self.path == "/inject":            # demo: force an anomaly
             inject_anomaly(int(body.get("seconds", 30)))
             return self._json({"ok": True, "detail": "anomaly injected"})
@@ -535,11 +748,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/config":            # live role/peer/threshold change
             with LOCK:
                 for k in ("role", "cluster", "peers", "thresholds",
-                          "contact_plan", "ground_url", "node_id"):
+                          "contact_plan", "ground_url", "node_id", "routing"):
                     if k in cmd:
                         CFG[k] = cmd[k]
                 save_config()
-            log(f"config updated: role={CFG['role']} peers={CFG.get('peers')}")
+            if set(cmd) - {"routing"}:
+                log(f"config updated: role={CFG['role']} peers={CFG.get('peers')}")
+            elif (cmd.get("routing") or {}).get("next_hop") != _last_hop[0]:
+                _last_hop[0] = (cmd.get("routing") or {}).get("next_hop")
+                log(f"EmRL route update: next hop = {_last_hop[0]}")
             return self._json({"ok": True, "role": CFG["role"]})
 
         if self.path == "/model/update":
@@ -570,11 +787,14 @@ def telemetry_loop():
             feats = collect_telemetry()
             score, label = run_inference(feats)
             INFER_COUNTS[label] = INFER_COUNTS.get(label, 0) + 1
-            LAST_RESULT.update(score=round(score, 4), label=label, t=time.time())
+            LAST_RESULT.update(score=round(score, 4), label=label, t=time.time(),
+                               **{k: feats.get(k) for k in EMAD_EVIDENCE})
             pkt = make_packet(feats, score, label)
             routed = route_packet(pkt, label)
             if label != "NORMAL":
-                log(f"{label} score={score:.2f} -> {routed}")
+                extra = f" EmAD={feats['emad_class']} (ESA truth: {feats.get('esa_true')})" \
+                    if "emad_class" in feats else ""
+                log(f"{label} score={score:.2f}{extra} -> {routed}")
             flush_queue()
         except Exception as e:
             log(f"telemetry loop error: {e}")
@@ -591,6 +811,12 @@ def heartbeat_loop():
                 "queue": len(STORE_QUEUE), "telemetry": feats,
                 "agent_port": CFG["agent_port"],
                 "inference": dict(LAST_RESULT), "counts": dict(INFER_COUNTS),
+                "route": {"next_hop": (emrl_routing() or {}).get("next_hop"),
+                          "stats": dict(ROUTE_STATS), "relay_queue": len(RELAY_QUEUE)},
+                "emad": {"model": _model_info.get("name"),
+                         "replay": bool(REPLAY and REPLAY.ok),
+                         "last": {k: LAST_RESULT.get(k) for k in
+                                  ("emad_class", "esa_true", "esa_row")}},
             }))
         except Exception:
             pass
@@ -609,7 +835,8 @@ def fusion_loop():
 
 def main():
     log(f"agent starting: {CFG['node_id']} role={CFG['role']} "
-        f"port={CFG['agent_port']} onnxruntime={'yes' if ort else 'no'}")
+        f"port={CFG['agent_port']} onnxruntime={'yes' if ort else 'no'} "
+        f"esa_replay={'yes' if REPLAY and REPLAY.ok else (REPLAY.err if REPLAY else 'no file')}")
     MODELS_DIR.mkdir(exist_ok=True)
     load_model()
     for fn in (telemetry_loop, heartbeat_loop, fusion_loop):

@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request, UploadFile, File, Form, WebSocket, WebSock
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import discovery, models_registry, security, sshops
+from .emrl_router import ROUTER, GS_ID
 from .fleet import Fleet, ROLES
 from .history import HISTORY
 
@@ -33,7 +34,15 @@ _ws_clients: set[WebSocket] = set()
 SERVER_PORT = 8000  # overwritten by main.py
 
 
+ADVERTISE_HOST: str | None = None  # set by main.py --advertise-host / $EMION_GS_HOST
+
+
 def local_ip() -> str:
+    """Address agents use to reach the GS. On a Windows Mobile Hotspot the
+    default route is the laptop's upstream link, so pass
+    --advertise-host 192.168.137.1 (the hotspot address) there."""
+    if ADVERTISE_HOST:
+        return ADVERTISE_HOST
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
@@ -103,6 +112,7 @@ def agent_config(node) -> dict:
         "heartbeat_interval_s": 5.0,
         "contact_plan": {"always_on": True, "period_s": 60, "window_s": 20},
         "simulate": False,
+        "routing": ROUTER.agent_routing_config(node.node_id),
     }
 
 
@@ -140,7 +150,9 @@ async def get_fleet():
 @app.post("/api/scan")
 async def scan_network(req: Request):
     body = await req.json() if await req.body() else {}
-    subnet = body.get("subnet") or discovery.local_subnet()
+    subnet = body.get("subnet") or (
+        f"{ADVERTISE_HOST.rsplit('.', 1)[0]}.0/24" if ADVERTISE_HOST
+        else discovery.local_subnet())
     found = await asyncio.to_thread(discovery.scan, subnet)
     known = {n["host"] for n in fleet.all()}
     for f in found:
@@ -372,6 +384,8 @@ async def ingest_heartbeat(req: Request):
                            b.get("model_version", "-"), b.get("role"))
     if b.get("agent_port"):
         node.agent_port = int(b["agent_port"])
+    node.route = b.get("route") or {}
+    node.emad = b.get("emad") or {}
     HISTORY.add_telemetry(b["node_id"], b.get("telemetry", {}), env.get("ts"))
     inf = b.get("inference") or {}
     if inf.get("score") is not None:
@@ -384,13 +398,23 @@ async def ingest_heartbeat(req: Request):
 
 
 @app.post("/ingest/packet")
-async def ingest_packet(req: Request):
+async def ingest_packet(req: Request, via: str | None = None, hop: str | None = None):
     env = await req.json()
     if not security.check_envelope(env):
         await broadcast("event", {"type": "packet_rejected",
                                   "detail": "invalid signature/stale packet"})
         return JSONResponse({"ok": False}, status_code=403)
     body = env["body"]
+    src = body.get("source", "")
+    last_hop = via or hop or src
+    # emulated jammed link into the GS: silent loss, like a real RF link
+    if ROUTER.should_drop(last_hop, GS_ID):
+        ROUTER.count(src, "lost")
+        return {"ok": False, "dropped": True}
+    ROUTER.count(src, "delivered")
+    if via:
+        ROUTER.count(src, "relayed")
+    body = dict(body, path=[src] + ([via] if via else []) + [GS_ID])
     PACKETS.append(body)
     label = body.get("prediction")
     if label in ("SUSPICIOUS", "CRITICAL"):
@@ -461,6 +485,93 @@ async def export_log():
         return JSONResponse({"error": "no log yet"}, status_code=404)
     return FileResponse(LOG_FILE, media_type="application/x-ndjson",
                         filename="emion_swarm_log.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# EmRL routing (ground computes, nodes execute)
+# ---------------------------------------------------------------------------
+
+def _node_health() -> dict:
+    """Latest EmAD anomaly score per node (max of the last 3 inferences)."""
+    snap = HISTORY.snapshot()
+    return {n: max((p["score"] for p in pts[-3:]), default=0.0)
+            for n, pts in snap["scores"].items()}
+
+
+def _push_routes() -> dict:
+    nodes = fleet.all()
+    ROUTER.compute(nodes, _node_health())
+    pushed = {}
+    for d in nodes:
+        if not d["online"] or not ROUTER.needs_push(d["node_id"]):
+            continue
+        cfg = ROUTER.agent_routing_config(d["node_id"])
+        try:
+            agent_http(fleet.get(d["node_id"]), "/config", {"routing": cfg}, True, 4)
+            pushed[d["node_id"]] = cfg["next_hop"]
+        except Exception as e:  # noqa: BLE001
+            ROUTER.last_pushed.pop(d["node_id"], None)  # retry next round
+            pushed[d["node_id"]] = f"push failed: {e}"
+    return pushed
+
+
+async def routing_loop():
+    prev = {}
+    while True:
+        try:
+            pushed = await asyncio.to_thread(_push_routes)
+            snap = ROUTER.snapshot()
+            hops = {k: v["next_hop"] for k, v in snap["decisions"].items()}
+            for nid, hop in hops.items():
+                if prev.get(nid) != hop:
+                    HISTORY.add_log("emrl_route", nid,
+                                    f"next hop -> {hop} ({snap['policy']})", "info")
+                    await broadcast("event", {"type": "emrl_route", "node": nid,
+                                              "detail": f"next hop -> {hop} "
+                                                        f"path {' → '.join(snap['decisions'][nid]['path'])}"})
+            prev = hops
+            await broadcast("routing", snap)
+        except Exception as e:  # noqa: BLE001
+            print("routing loop error:", e)
+        await asyncio.sleep(3)
+
+
+@app.on_event("startup")
+async def _start_routing():
+    asyncio.create_task(routing_loop())
+
+
+@app.get("/api/routing")
+async def get_routing():
+    return ROUTER.snapshot()
+
+
+@app.post("/api/routing/policy")
+async def set_routing_policy(req: Request):
+    b = await req.json()
+    if b.get("policy") not in ("emrl", "direct"):
+        return JSONResponse({"error": "policy must be emrl or direct"}, status_code=400)
+    ROUTER.policy = b["policy"]
+    ROUTER.last_pushed.clear()
+    await broadcast("event", {"type": "routing_policy", "detail": b["policy"]})
+    return ROUTER.snapshot()
+
+
+@app.post("/api/routing/link")
+async def set_link(req: Request):
+    b = await req.json()
+    ROUTER.set_link(b["a"], b["b"], bool(b.get("jammed")))
+    state = "JAMMED" if b.get("jammed") else "clear"
+    HISTORY.add_log("link", None, f"{b['a']}↔{b['b']} {state}",
+                    "warning" if b.get("jammed") else "info")
+    await broadcast("event", {"type": "link_state", "detail": f"{b['a']}↔{b['b']} {state}"})
+    return ROUTER.snapshot()
+
+
+@app.post("/api/routing/reset_stats")
+async def reset_routing_stats():
+    ROUTER.stats.clear()
+    return ROUTER.snapshot()
 
 
 @app.websocket("/ws")

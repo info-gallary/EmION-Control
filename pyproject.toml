@@ -12,6 +12,9 @@ dependencies = [
     "uvicorn[standard]>=0.29",
     "python-multipart>=0.0.9",
     "paramiko>=3.4",
+    # EmRL policy (ONNX) runs on the Ground Station
+    "onnxruntime>=1.17",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
