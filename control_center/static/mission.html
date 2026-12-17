@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmION · RPi Satellite Constellation Testbed</title>
+<style>
+  :root {
+    --bg: #050b14; --bg2: #0a1626; --card: rgba(14, 28, 46, 0.78); --card-solid: #0e1c2e;
+    --line: rgba(120, 170, 220, 0.16); --line2: rgba(120, 170, 220, 0.28);
+    --ink: #e6f0fb; --ink2: #9fb3c8; --muted: #6b8199;
+    --cyan: #38bdf8; --green: #34d399; --amber: #fbbf24; --red: #f87171; --violet: #a78bfa;
+    --s1: #38bdf8; --s2: #f472b6; --gs: #fbbf24;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: var(--ink);
+    background: radial-gradient(1200px 600px at 70% -10%, #12305a 0%, transparent 60%),
+                radial-gradient(900px 500px at -10% 110%, #2a1240 0%, transparent 55%), var(--bg);
+    font-size: 13.5px; overflow-x: hidden;
+  }
+  body::before {  /* starfield */
+    content: ""; position: fixed; inset: 0; pointer-events: none; opacity: .55;
+    background-image:
+      radial-gradient(1px 1px at 12% 22%, #fff8, transparent), radial-gradient(1px 1px at 78% 12%, #fff6, transparent),
+      radial-gradient(1px 1px at 43% 67%, #fff5, transparent), radial-gradient(1px 1px at 88% 81%, #fff7, transparent),
+      radial-gradient(1px 1px at 23% 91%, #fff5, transparent), radial-gradient(1px 1px at 61% 37%, #fff4, transparent),
+      radial-gradient(1.5px 1.5px at 33% 8%, #fff9, transparent), radial-gradient(1px 1px at 93% 48%, #fff6, transparent);
+  }
+  header {
+    position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 16px;
+    padding: 10px 18px; background: rgba(5, 11, 20, 0.82); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand .logo {
+    width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-size: 18px;
+    background: conic-gradient(from 210deg, #38bdf8, #a78bfa, #f472b6, #38bdf8); box-shadow: 0 0 18px #38bdf855;
+  }
+  .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: .02em; }
+  .brand .sub { font-size: 11.5px; color: var(--ink2); }
+  .clock { display: flex; flex-direction: column; align-items: center; margin-left: 10px; }
+  .clock .t { font-family: var(--mono); font-size: 22px; font-weight: 600; letter-spacing: .04em;
+              text-shadow: 0 0 12px #38bdf866; }
+  .clock .d { font-size: 11px; color: var(--ink2); font-family: var(--mono); }
+  .chips { display: flex; gap: 4px; background: #0b1626; border: 1px solid var(--line);
+           border-radius: 10px; padding: 3px; }
+  .chip { font: inherit; font-size: 12px; font-weight: 600; color: var(--ink2); background: transparent;
+          border: 0; border-radius: 7px; padding: 5px 10px; cursor: pointer; }
+  .chip:hover { color: var(--ink); background: #ffffff0d; }
+  .chip.on { color: #04111f; background: var(--cyan); box-shadow: 0 0 12px #38bdf866; }
+  .btn { font: inherit; font-size: 12.5px; font-weight: 600; color: var(--ink); cursor: pointer;
+         background: linear-gradient(180deg, #16304d, #0f2238); border: 1px solid var(--line2);
+         border-radius: 9px; padding: 6px 12px; transition: .15s; }
+  .btn:hover { border-color: var(--cyan); box-shadow: 0 0 12px #38bdf833; }
+  .btn.warn:hover { border-color: var(--amber); box-shadow: 0 0 12px #fbbf2433; }
+  .btn.danger { border-color: #f8717166; color: #fecaca; background: linear-gradient(180deg, #3b1620, #2a0f17); }
+  .btn.sm { font-size: 11.5px; padding: 4px 9px; }
+  .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600;
+          padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line2); color: var(--ink2); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .on .dot, .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  a.nav { color: var(--ink2); text-decoration: none; font-size: 12.5px; }
+  a.nav:hover { color: var(--cyan); }
+
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 14px; padding: 14px 18px 18px; }
+  @media (max-width: 1280px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+          box-shadow: 0 10px 30px #0006, inset 0 1px 0 #ffffff08; backdrop-filter: blur(6px); }
+  .card > .hd { display: flex; align-items: center; gap: 10px; padding: 10px 14px 0; }
+  .card h2 { font-size: 11.5px; font-weight: 700; color: var(--ink2); letter-spacing: .12em; text-transform: uppercase; }
+  .card .bd { padding: 10px 14px 14px; }
+  .muted { color: var(--muted); font-size: 11.5px; }
+  .mono { font-family: var(--mono); }
+  .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+  #mapWrap { position: relative; padding: 8px; }
+  #map { width: 100%; display: block; border-radius: 10px; }
+  .maplegend { position: absolute; left: 20px; bottom: 18px; display: flex; gap: 12px; flex-wrap: wrap;
+               font-size: 11px; color: var(--ink2); background: #050b14cc; padding: 6px 10px; border-radius: 8px;
+               border: 1px solid var(--line); }
+  .maplegend i { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+  .nextev { position: absolute; right: 20px; top: 18px; text-align: right; background: #050b14cc;
+            border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+  .nextev .big { font-family: var(--mono); font-size: 20px; font-weight: 700; color: var(--amber); }
+  #timeline { width: 100%; height: 132px; display: block; }
+
+  .sat { overflow: hidden; position: relative; }
+  .sat::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--c); box-shadow: 0 0 14px var(--c); }
+  .sat .top { display: flex; align-items: center; gap: 10px; padding: 12px 14px 4px; }
+  .sat .badge { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center;
+                font-weight: 800; font-size: 15px; color: #04111f; background: var(--c); box-shadow: 0 0 16px var(--c); }
+  .sat .nm { font-weight: 700; font-size: 15px; }
+  .sat .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 8px 14px; }
+  .kv .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
+  .kv .v { font-family: var(--mono); font-size: 13.5px; font-weight: 600; }
+  .contact { margin: 4px 14px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
+             display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+  .contact.up { border-color: #34d39966; background: #34d39914; }
+  .contact .big { font-family: var(--mono); font-weight: 700; font-size: 15px; }
+  .emad { display: grid; grid-template-columns: 76px 1fr; gap: 10px; padding: 8px 14px; align-items: center; }
+  .gauge { position: relative; width: 76px; height: 76px; }
+  .gauge svg { transform: rotate(-90deg); }
+  .gauge .val { position: absolute; inset: 0; display: grid; place-items: center; font-family: var(--mono);
+                font-weight: 700; font-size: 16px; }
+  .lbl { font-weight: 800; letter-spacing: .06em; font-size: 12px; }
+  .lbl.NORMAL { color: var(--green); } .lbl.SUSPICIOUS { color: var(--amber); } .lbl.CRITICAL { color: var(--red); }
+  .spark { width: 100%; height: 30px; display: block; }
+  .bar { height: 7px; border-radius: 6px; background: #ffffff12; overflow: hidden; }
+  .bar > span { display: block; height: 100%; border-radius: 6px; }
+  .sat .foot { display: flex; gap: 8px; align-items: center; padding: 6px 14px 14px; flex-wrap: wrap; }
+  .route { font-family: var(--mono); font-size: 12.5px; padding: 6px 10px; border-radius: 8px;
+           background: #a78bfa14; border: 1px solid #a78bfa44; color: #ddd6fe; }
+  .sat.offline { filter: saturate(.3) brightness(.8); }
+
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em;
+       padding: 6px 6px; border-bottom: 1px solid var(--line); font-weight: 700; }
+  td { padding: 7px 6px; border-bottom: 1px solid var(--line); vertical-align: top; font-size: 12.5px; }
+  tr:last-child td { border-bottom: 0; }
+  .pbar { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11.5px; margin: 1px 0; }
+  .pbar .bar { flex: 1; min-width: 60px; }
+  .feed { height: 280px; overflow-y: auto; padding-right: 4px; }
+  .feed .row { display: grid; grid-template-columns: 62px 1fr; gap: 8px; padding: 6px 2px;
+               border-bottom: 1px solid var(--line); font-size: 12.3px; animation: fadein .4s; }
+  .feed .t { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .feed .CRITICAL { color: var(--red); font-weight: 700; } .feed .SUSPICIOUS { color: var(--amber); font-weight: 700; }
+  .feed .NORMAL { color: var(--green); } .feed .AOS { color: var(--green); font-weight: 700; }
+  .feed .LOS { color: var(--ink2); font-weight: 700; } .feed .ev { color: var(--violet); font-weight: 600; }
+  @keyframes fadein { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; } }
+  .split { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
+  @media (max-width: 1500px) { .split { grid-template-columns: 1fr; } }
+  .links { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tag { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 6px; letter-spacing: .04em; }
+  .tag.green { background: #34d39922; color: var(--green); } .tag.red { background: #f8717122; color: var(--red); }
+  .tag.amber { background: #fbbf2422; color: var(--amber); } .tag.violet { background: #a78bfa22; color: #c4b5fd; }
+  .tag.gray { background: #ffffff10; color: var(--ink2); }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #0e1c2ef2;
+           border: 1px solid var(--line2); border-radius: 12px; padding: 10px 16px; font-size: 13px;
+           box-shadow: 0 10px 30px #000a; opacity: 0; transition: .3s; pointer-events: none; z-index: 20; }
+  .toast.show { opacity: 1; }
+  .demo { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .demo button { text-align: left; display: flex; gap: 8px; align-items: flex-start; padding: 7px 9px; }
+  .demo .n { flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
+             font-size: 11px; font-weight: 800; color: #04111f; background: var(--cyan); }
+  .demo .tx { font-size: 12px; line-height: 1.25; } .demo .tx small { display: block; color: var(--muted); font-weight: 500; font-size: 11px; }
+  .demo button.done .n { background: var(--green); }
+  #demoHint { margin-top: 8px; padding: 8px 10px; border-radius: 9px; background: #38bdf812; border: 1px solid #38bdf844;
+              font-size: 12.3px; color: var(--ink2); min-height: 36px; }
+  .stat { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+  .stat .kv { background: #ffffff06; border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">🛰</div>
+    <div><h1>EmION · RPi Satellite Constellation Testbed</h1><div class="sub" id="gsName">Ground Station</div></div>
+  </div>
+  <div class="clock"><div class="t" id="clk">--:--:--</div><div class="d" id="clkd">UTC · mission time</div></div>
+  <div class="chips" id="speedChips">
+    <button class="chip" data-m="auto">AUTO</button>
+    <button class="chip" data-m="1x">1×</button>
+    <button class="chip" data-m="10x">10×</button>
+    <button class="chip" data-m="60x">60×</button>
+    <button class="chip" data-m="300x">300×</button>
+  </div>
+  <span class="pill" id="speedPill">×–</span>
+  <button class="btn" onclick="skipPass()" title="jump the mission clock to 90 s before the next ground-station pass">⏭ Next pass</button>
+  <span class="spacer"></span>
+  <span class="pill" id="conn"><span class="dot"></span>connecting</span>
+  <span class="pill" id="tlePill" title="orbit source">TLE –</span>
+  <a class="nav" href="/ops">⚙ Ops console</a>
+  <a class="nav" href="/dashboard">📊 Dashboard</a>
+</header>
+
+<main>
+  <div class="col">
+    <div class="card" id="mapWrap">
+      <canvas id="map"></canvas>
+      <div class="nextev"><div class="muted" id="nextLbl">next event</div><div class="big" id="nextVal">–</div><div class="muted" id="nextReal"></div></div>
+      <div class="maplegend">
+        <span><i style="background:var(--s1)"></i>S1 track</span>
+        <span><i style="background:var(--s2)"></i>S2 track</span>
+        <span><i style="background:var(--green)"></i>GS downlink (in pass)</span>
+        <span><i style="background:var(--violet)"></i>S1↔S2 cross-link</span>
+        <span><i style="background:var(--red)"></i>jammed</span>
+        <span>◐ night side · ☀ subsolar point</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="hd"><h2>Contact plan · SGP4</h2><span class="muted" id="planInfo"></span></div>
+      <div class="bd" style="padding-top:6px"><canvas id="timeline"></canvas></div>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="hd"><h2>EmRL routing</h2><span class="muted" id="engine"></span><span class="spacer"></span>
+          <div class="chips"><button class="chip" id="polEmrl" onclick="setPolicy('emrl')">🧠 EmRL</button>
+            <button class="chip" id="polDirect" onclick="setPolicy('direct')">➡ Direct</button></div>
+        </div>
+        <div class="bd">
+          <div class="stat" id="dstats"></div>
+          <div class="links" id="jamBtns" style="margin-bottom:8px"></div>
+          <table><thead><tr><th>Sat</th><th>Decision</th><th>Policy P(·)</th></tr></thead><tbody id="rtBody"></tbody></table>
+          <div class="muted" style="margin-top:8px">Ground runs the EmRL contact-attention PPO over the SGP4 contact plan
+            (AACR reliability = link × EmAD health × trust). Bundles move only on real contacts; ⏸ = store-carry-forward.
+            🛡 = reliability shield overrode the raw policy choice.</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="hd"><h2>Mission feed</h2><span class="spacer"></span>
+          <div class="chips"><button class="chip on" data-f="all" onclick="setFeed(this)">All</button>
+            <button class="chip" data-f="alerts" onclick="setFeed(this)">Alerts</button>
+            <button class="chip" data-f="link" onclick="setFeed(this)">Links</button></div></div>
+        <div class="bd"><div class="feed" id="feed"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="col" id="satCol">
+    <div class="card" id="demoCard">
+      <div class="hd"><h2>Demo script</h2><span class="muted">laptop = Ground Station · each Raspberry Pi 5 = one satellite</span></div>
+      <div class="bd">
+        <div class="demo">
+          <button class="btn" onclick="demo(1, this)"><span class="n">1</span><span class="tx">Next pass<small>AOS · stored bundles dump to GS</small></span></button>
+          <button class="btn" onclick="demo(2, this)"><span class="n">2</span><span class="tx">Anomaly on S2<small>EmAD flags ESA thermal fault</small></span></button>
+          <button class="btn" onclick="demo(3, this)"><span class="n">3</span><span class="tx">Jam GS↔S2<small>EmRL relays over S1 cross-link</small></span></button>
+          <button class="btn" onclick="demo(4, this)"><span class="n">4</span><span class="tx">Direct baseline<small>no EmRL: alerts lost / delayed</small></span></button>
+          <button class="btn" onclick="demo(5, this)"><span class="n">5</span><span class="tx">Anomaly on S1<small>AACR: avoid the suspect relay</small></span></button>
+          <button class="btn" onclick="demo(6, this)"><span class="n">↺</span><span class="tx">Reset demo<small>clear jams · EmRL · counters</small></span></button>
+        </div>
+        <div id="demoHint">Pick a step. The map, contact plan and EmRL panel show what the constellation does.</div>
+      </div>
+    </div>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[<>&"]/g, c => ({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));
+const SATC = {S1: "#38bdf8", S2: "#f472b6", S3: "#34d399", S4: "#fbbf24"};
+let SIMST = null, RECV = 0, PLAN = null, TRACKS = null, ROUT = null, FLEET = {}, SAT_IDS = ["S1", "S2"];
+let SCORES = {}, LAND = [], FEEDF = "all";
+const anims = [];
+
+/* ---------------- time helpers ---------------- */
+const simNow = () => SIMST ? SIMST.t + (Date.now() / 1000 - RECV) * SIMST.speed : Date.now() / 1000;
+const pad = n => String(n).padStart(2, "0");
+function hms(t) { const d = new Date(t * 1000); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`; }
+function hm(t) { const d = new Date(t * 1000); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; }
+function dur(s) {
+  s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(x)}s` : `${x}s`;
+}
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600); }
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  return r.json();
+}
+
+/* ---------------- data loading ---------------- */
+async function loadAll() {
+  try { LAND = await (await fetch("/static/world_land.json")).json(); } catch (e) { LAND = []; }
+  await Promise.all([loadSim(), loadTracks(), loadRouting(), loadHistory(), loadEvents()]);
+}
+async function loadSim() {
+  const r = await api("/api/sim");
+  if (!r.enabled) { $("planInfo").textContent = "orbit sim: " + (r.error || "starting…"); return; }
+  SAT_IDS = r.sat_ids; PLAN = r.plan; onSimState(r.state);
+  $("planInfo").textContent = `${Object.entries(PLAN.pair).map(([k, v]) => k + " = " + v).join(" · ")} · elevation mask ${PLAN.elev_mask_deg}° · ISL ≤ ${PLAN.isl_max_km} km`;
+}
+async function loadTracks() { const t = await api("/api/sim/tracks"); if (t && Object.keys(t).length) TRACKS = t; }
+async function loadRouting() { ROUT = await api("/api/routing"); renderRouting(); }
+async function loadHistory() {
+  const h = await api("/api/history?since=" + (Date.now() / 1000 - 900));
+  SCORES = {}; for (const [n, pts] of Object.entries(h.scores || {})) SCORES[n] = pts.slice(-60);
+}
+async function loadEvents() {
+  const e = await api("/api/events");
+  (e.events || []).slice(-40).forEach(ev => ev.type === "event" && onEvent(ev.data, ev.ts, true));
+  (e.packets || []).slice(-15).forEach(p => onPacket(p, null, true));
+}
+
+/* ---------------- websocket ---------------- */
+function connectWS() {
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => setConn(true);
+  ws.onclose = () => { setConn(false); setTimeout(connectWS, 2000); };
+  ws.onmessage = m => {
+    const e = JSON.parse(m.data);
+    if (e.type === "sim") { onSimState(e.data.state); ROUT = e.data.routing; FLEET = e.data.fleet || FLEET; renderRouting(); renderSats(); }
+    else if (e.type === "packet") onPacket(e.data, e.ts);
+    else if (e.type === "event") onEvent(e.data, e.ts);
+  };
+  setInterval(() => { if (ws.readyState === 1) ws.send("ping"); }, 20000);
+}
+function setConn(ok) { $("conn").className = "pill " + (ok ? "on" : ""); $("conn").innerHTML = `<span class="dot"></span>${ok ? "GS live" : "reconnecting"}`; }
+
+function onSimState(st) {
+  if (!st || !st.sats) return;
+  const plannedT0 = PLAN && PLAN.t0;
+  SIMST = st; RECV = Date.now() / 1000;
+  $("gsName").textContent = st.gs.name + ` · ${st.gs.lat.toFixed(2)}°, ${st.gs.lon.toFixed(2)}°`;
+  $("tlePill").textContent = "TLE · " + st.tle_source;
+  document.querySelectorAll("#speedChips .chip").forEach(c => c.classList.toggle("on", c.dataset.m === st.mode));
+  const fast = st.mode === "auto" ? (st.speed > 60 ? " · fast-forward" : " · pass window") : "";
+  $("speedPill").textContent = `×${Math.round(st.speed)}${fast}`;
+  // refresh plan/tracks when the sim jumped or the track window is stale
+  const t = st.t;
+  if (TRACKS) { const tr = Object.values(TRACKS)[0]; if (t < tr.t0 || t > tr.t0 + tr.step * (tr.lat.length - 10)) loadTracks(); }
+  if (PLAN && (t < PLAN.t0 || t > PLAN.t0 + PLAN.horizon_s * 0.5)) loadSim();
+}
+
+/* ---------------- feed ---------------- */
+function addFeed(ts, cls, tag, text, kind) {
+  const box = $("feed"), row = document.createElement("div");
+  row.className = "row"; row.dataset.kind = kind;
+  const time = new Date((ts || Date.now() / 1000) * 1000).toLocaleTimeString([], {hour12: false});
+  row.innerHTML = `<span class="t">${time}</span><span><span class="${cls}">${esc(tag)}</span> ${text}</span>`;
+  row.hidden = !(FEEDF === "all" || FEEDF === kind);
+  box.prepend(row); while (box.children.length > 160) box.lastChild.remove();
+}
+function setFeed(btn) {
+  FEEDF = btn.dataset.f;
+  btn.parentNode.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c === btn));
+  $("feed").querySelectorAll(".row").forEach(r => r.hidden = !(FEEDF === "all" || FEEDF === r.dataset.kind));
+}
+function onPacket(p, ts, quiet) {
+  const ev = p.evidence || {}, sev = p.prediction;
+  PKT_TOTAL++; if (sev !== "NORMAL") ALERT_TOTAL++;
+  const path = (p.path || [p.source, "GS"]).join(" → ");
+  const lat = p.orbit ? ` · @ ${Number(p.orbit.lat).toFixed(1)}°, ${Number(p.orbit.lon).toFixed(1)}°` : "";
+  const emad = ev.emad_class ? ` · EmAD <b>${esc(ev.emad_class)}</b>${ev.esa_true ? ` <span class="muted">(ESA truth ${esc(ev.esa_true)})</span>` : ""}` : "";
+  const lat2 = p.latency_s != null ? ` · <span class="muted">${p.latency_s > 120 ? "stored " + dur(p.latency_s) : "live"}</span>` : "";
+  if (sev !== "NORMAL" || !quiet)
+    addFeed(ts, sev, (sev === "CRITICAL" ? "⛔ " : sev === "SUSPICIOUS" ? "⚠ " : "✔ ") + sev,
+            `<span class="mono">${esc(path)}</span> score ${p.score}${emad}${lat}${lat2}`, sev === "NORMAL" ? "all" : "alerts");
+  if (!quiet && p.path) anims.push({path: p.path, t: performance.now(), sev});
+}
+function onEvent(d, ts, quiet) {
+  const ty = d.type || "event";
+  if (ty === "AOS" || ty === "LOS") addFeed(ts, ty, ty === "AOS" ? "📡 AOS" : "📴 LOS", esc((d.detail || "").replace(/^(AOS|LOS) /, "")), "link");
+  else if (ty === "emrl_route") addFeed(ts, "ev", "🧠 EmRL", `${esc(d.node)} ${esc(d.detail)}`, "link");
+  else if (ty === "link_state") addFeed(ts, "ev", "📶 link", esc(d.detail), "link");
+  else if (ty === "anomaly_injected") addFeed(ts, "SUSPICIOUS", "⚡ inject", `${esc(d.node)} → replaying ESA Thermal-anomaly segment`, "alerts");
+  else if (!quiet || ty === "model_activated") addFeed(ts, "ev", ty, `${d.node ? esc(d.node) + ": " : ""}${esc(d.detail || "")}`, "all");
+}
+
+/* ---------------- satellite cards ---------------- */
+function gauge(score, label) {
+  const c = label === "CRITICAL" ? "var(--red)" : label === "SUSPICIOUS" ? "var(--amber)" : "var(--green)";
+  const r = 32, L = 2 * Math.PI * r, f = Math.max(0, Math.min(1, score || 0));
+  return `<div class="gauge"><svg width="76" height="76"><circle cx="38" cy="38" r="${r}" stroke="#ffffff14" stroke-width="7" fill="none"/>
+    <circle cx="38" cy="38" r="${r}" stroke="${c}" stroke-width="7" fill="none" stroke-linecap="round"
+      stroke-dasharray="${L * f} ${L}" style="filter:drop-shadow(0 0 6px ${c})"/></svg>
+    <div class="val">${score == null ? "–" : score.toFixed(2)}</div></div>`;
+}
+function spark(id, pts, color) {
+  const cv = $(id); if (!cv) return;
+  const W = cv.width = cv.clientWidth * devicePixelRatio, H = cv.height = 30 * devicePixelRatio;
+  const ctx = cv.getContext("2d"); ctx.clearRect(0, 0, W, H);
+  if (!pts || pts.length < 2) return;
+  const y = v => H - 2 - v * (H - 4);
+  ctx.strokeStyle = "#f8717155"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(0, y(.85)); ctx.lineTo(W, y(.85)); ctx.stroke(); ctx.setLineDash([]);
+  ctx.beginPath(); pts.forEach((p, i) => { const x = i / (pts.length - 1) * W; i ? ctx.lineTo(x, y(p.score)) : ctx.moveTo(x, y(p.score)); });
+  ctx.strokeStyle = color; ctx.lineWidth = 1.6 * devicePixelRatio; ctx.stroke();
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fillStyle = color + "22"; ctx.fill();
+}
+function renderSats() {
+  if (!SIMST) return;
+  const col = $("satCol");
+  for (const sid of SAT_IDS) {
+    let el = $("sat-" + sid);
+    if (!el) { el = document.createElement("div"); el.id = "sat-" + sid; el.className = "card sat"; el.style.setProperty("--c", SATC[sid] || "#38bdf8"); col.appendChild(el); }
+    const s = SIMST.sats[sid] || {}, f = FLEET[sid] || {}, tel = f.telemetry || {}, dec = (ROUT && ROUT.decisions || {})[sid];
+    const pts = SCORES[sid] || [], last = pts[pts.length - 1] || {};
+    const emad = (f.emad || {}).last || {}, route = f.route || {};
+    const t = simNow();
+    let contact;
+    if (s.gs_contact) contact = `<div class="contact up"><span class="tag green">IN PASS</span><span>elev <b class="mono">${s.elev_gs}°</b> · range <b class="mono">${s.range_gs_km} km</b></span><span class="spacer"></span><span class="muted">LOS in</span><span class="big">${dur(s.next_los - t)}</span></div>`;
+    else if (s.next_aos) contact = `<div class="contact"><span class="tag gray">NO CONTACT</span><span class="muted">next AOS ${hm(s.next_aos)} UTC</span><span class="spacer"></span><span class="big" style="color:var(--amber)">${dur(s.next_aos - t)}</span></div>`;
+    else contact = `<div class="contact"><span class="tag gray">NO CONTACT</span><span class="muted">no pass in the next 12 h</span></div>`;
+    const bat = s.battery ?? 0, batc = bat > 50 ? "var(--green)" : bat > 25 ? "var(--amber)" : "var(--red)";
+    let hop = "–";
+    if (dec) {
+      const sh = dec.shield_overrode ? ` <span class="tag violet" title="PPO chose ${esc(dec.policy_choice)}">🛡</span>` : "";
+      hop = dec.next_hop === "HOLD" ? `⏸ HOLD (store-carry-forward)${sh}` :
+            dec.next_hop === "GS" ? (dec.wait_s > 0 ? `→ GS · wait ${dur(dec.wait_s)} for AOS${sh}` : `→ GS · downlink now${sh}`) :
+            `→ ${esc(dec.next_hop)} · cross-link relay${sh}`;
+    }
+    el.classList.toggle("offline", !f.online);
+    el.innerHTML = `
+      <div class="top"><div class="badge">${esc(sid)}</div>
+        <div><div class="nm">${esc(s.name || sid)}</div><div class="muted">Raspberry Pi 5 ${f.host ? "@ " + esc(f.host) : "(not connected)"} · Iridium-NEXT orbit</div></div>
+        <span class="spacer"></span><span class="pill ${f.online ? "on" : ""}"><span class="dot"></span>${f.online ? "ONLINE" : "OFFLINE"}</span></div>
+      <div class="grid">
+        <div class="kv"><div class="k">Lat / Lon</div><div class="v">${(s.lat ?? 0).toFixed(1)}°, ${(s.lon ?? 0).toFixed(1)}°</div></div>
+        <div class="kv"><div class="k">Altitude</div><div class="v">${s.alt_km ?? "–"} km</div></div>
+        <div class="kv"><div class="k">Velocity</div><div class="v">${s.speed_kms ?? "–"} km/s</div></div>
+        <div class="kv"><div class="k">${s.sunlit ? "☀ Sunlit" : "🌑 Eclipse"}</div><div class="v" style="color:${s.sunlit ? "var(--amber)" : "var(--violet)"}">${s.sunlit ? "charging" : "on battery"}</div></div>
+        <div class="kv" style="grid-column: span 2"><div class="k">Battery ${bat.toFixed(0)}%</div><div class="bar" style="margin-top:6px"><span style="width:${bat}%;background:${batc}"></span></div></div>
+      </div>
+      ${contact}
+      <div class="emad">${gauge(last.score, last.label)}
+        <div><div style="display:flex;gap:8px;align-items:center"><span class="lbl ${last.label || ""}">${last.label || "–"}</span>
+          <span class="muted">EmAD 1D-CNN · ${esc(f.model_version || "–")}</span></div>
+          <div style="margin:3px 0">class <b>${esc(emad.emad_class || "–")}</b> <span class="muted">· ESA truth ${esc(emad.esa_true || "–")} · row ${esc(emad.esa_row ?? "–")}</span></div>
+          <canvas class="spark" id="spark-${sid}"></canvas></div></div>
+      <div class="foot"><span class="route">${hop}</span>
+        <span class="pill" title="bundles in DTN custody on board">📦 ${route.dtn_queue ?? 0}${route.dtn_urgent ? ` · <b style="color:var(--red)">${route.dtn_urgent} alert</b>` : ""}</span>
+        <span class="pill" title="Raspberry Pi health">🌡 ${tel.temp != null ? Math.round(30 + tel.temp * 55) + "°C" : "–"} · CPU ${tel.cpu_load != null ? Math.round(tel.cpu_load * 100) + "%" : "–"}</span>
+        <span class="spacer"></span>
+        <button class="btn warn sm" onclick="inject('${sid}')">⚡ Inject anomaly</button></div>`;
+    spark("spark-" + sid, pts, SATC[sid] || "#38bdf8");
+  }
+  renderGround();
+  // next event banner
+  const t = simNow(); let best = null;
+  for (const sid of SAT_IDS) { const s = SIMST.sats[sid]; if (!s) continue;
+    const ev = s.gs_contact ? {k: `${sid} LOS`, t: s.next_los} : s.next_aos ? {k: `${sid} AOS`, t: s.next_aos} : null;
+    if (ev && (!best || ev.t < best.t)) best = ev; }
+  if (best) { $("nextLbl").textContent = "next event · " + best.k; $("nextVal").textContent = "T-" + dur(best.t - t);
+    $("nextReal").textContent = `≈ ${dur((best.t - t) / Math.max(1, SIMST.speed))} real time at ×${Math.round(SIMST.speed)}`; }
+}
+
+let PKT_TOTAL = 0, ALERT_TOTAL = 0;
+function renderGround() {
+  let el = $("gsCard");
+  if (!el) { el = document.createElement("div"); el.id = "gsCard"; el.className = "card sat"; el.style.setProperty("--c", "#fbbf24"); $("satCol").appendChild(el); }
+  const gs = SIMST.gs, t = simNow();
+  const tracking = SAT_IDS.filter(s => (SIMST.sats[s] || {}).gs_contact);
+  const tgt = tracking.length ? tracking.map(s => `<b style="color:${SATC[s]}">${s}</b> el <span class="mono">${SIMST.sats[s].elev_gs}°</span> · <span class="mono">${SIMST.sats[s].range_gs_km} km</span>`).join("<br>")
+    : '<span class="muted">antenna parked · waiting for AOS</span>';
+  const dec = ROUT ? ROUT.model : "–", mv = Object.values(FLEET).map(f => f.model_version).find(Boolean) || "–";
+  el.innerHTML = `
+    <div class="top"><div class="badge">GS</div><div><div class="nm">Ground Station</div><div class="muted">this laptop · site ${esc(gs.name.replace("GS · ", ""))}</div></div>
+      <span class="spacer"></span><span class="pill ${tracking.length ? "on" : ""}"><span class="dot"></span>${tracking.length ? "TRACKING" : "IDLE"}</span></div>
+    <div class="grid" style="grid-template-columns: 1.3fr 1fr 1fr">
+      <div class="kv"><div class="k">Antenna</div><div class="v" style="font-size:12.5px">${tgt}</div></div>
+      <div class="kv"><div class="k">Bundles rx</div><div class="v" style="color:var(--green)">${PKT_TOTAL}</div></div>
+      <div class="kv"><div class="k">Alerts rx</div><div class="v" style="color:${ALERT_TOTAL ? "var(--red)" : "var(--ink)"}">${ALERT_TOTAL}</div></div>
+      <div class="kv"><div class="k">Site</div><div class="v" style="font-size:12.5px">${gs.lat.toFixed(3)}°, ${gs.lon.toFixed(3)}°</div></div>
+      <div class="kv"><div class="k">EmAD on board</div><div class="v" style="font-size:12.5px">${esc(mv)}</div></div>
+      <div class="kv"><div class="k">EmRL policy</div><div class="v" style="font-size:12.5px">${esc((dec || "–").replace(".onnx", ""))}</div></div>
+    </div>
+    <div class="muted" style="padding:2px 14px 14px">Orbits: SGP4 from ${esc(SIMST.tle_source)} TLEs · contact = elevation ≥ ${PLAN ? PLAN.elev_mask_deg : 10}° ·
+      GUI served to this machine only · Pis talk to the GS over the hotspot</div>`;
+}
+
+/* ---------------- routing panel ---------------- */
+function renderRouting() {
+  if (!ROUT) return;
+  $("engine").textContent = "· " + ROUT.engine + (ROUT.model ? ` (${ROUT.model})` : "");
+  $("polEmrl").classList.toggle("on", ROUT.policy === "emrl"); $("polDirect").classList.toggle("on", ROUT.policy === "direct");
+  const st = ROUT.stats || {}; let d = 0, r = 0, l = 0; for (const v of Object.values(st)) { d += v.delivered || 0; r += v.relayed || 0; l += v.lost || 0; }
+  $("dstats").innerHTML = `<div class="kv"><div class="k">Delivered</div><div class="v" style="color:var(--green)">${d}</div></div>
+    <div class="kv"><div class="k">Via cross-link</div><div class="v" style="color:var(--violet)">${r}</div></div>
+    <div class="kv"><div class="k">Lost</div><div class="v" style="color:${l ? "var(--red)" : "var(--ink)"}">${l}</div></div>
+    <div class="kv"><div class="k">Policy</div><div class="v">${ROUT.policy === "emrl" ? "EmRL" : "Direct"}</div></div>`;
+  const pairs = [["GS", "S1"], ["GS", "S2"], ["S1", "S2"]].filter(([a, b]) => [a, b].every(x => x === "GS" || SAT_IDS.includes(x)));
+  $("jamBtns").innerHTML = pairs.map(([a, b]) => { const k = [a, b].sort().join("|"), j = (ROUT.links[k] || {}).jammed;
+    return `<button class="btn sm ${j ? "danger" : ""}" onclick="jam('${a}','${b}',${!j})">${j ? "⛔ " + a + "↔" + b + " JAMMED" : "📶 jam " + a + "↔" + b}</button>`; }).join("")
+    + `<button class="btn sm" onclick="api('/api/routing/reset_stats',{}).then(r=>{ROUT=r;renderRouting()})">↺ reset counters</button>`;
+  const rows = Object.entries(ROUT.decisions || {}).sort();
+  $("rtBody").innerHTML = rows.map(([sid, dec]) => {
+    const opts = (dec.options || []).slice(0, 4).map(o => `<div class="pbar"><span style="width:84px">${o.shielded ? "🛡 " : ""}${esc(o.id)}${o.wait_s > 0 ? " +" + dur(o.wait_s) : ""}</span>
+      <div class="bar"><span style="width:${(o.p * 100).toFixed(0)}%;background:${o.id === "GS" ? "var(--green)" : "var(--violet)"}"></span></div><span>${(o.p * 100).toFixed(0)}%</span></div>`).join("")
+      + (dec.p_hold != null ? `<div class="pbar"><span style="width:84px">⏸ hold</span><div class="bar"><span style="width:${(dec.p_hold * 100).toFixed(0)}%;background:var(--amber)"></span></div><span>${(dec.p_hold * 100).toFixed(0)}%</span></div>` : "");
+    const tag = dec.next_hop === "HOLD" ? '<span class="tag amber">HOLD</span>' : dec.next_hop === "GS" ? '<span class="tag green">→ GS</span>' : `<span class="tag violet">→ ${esc(dec.next_hop)}</span>`;
+    return `<tr><td><b style="color:${SATC[sid] || "#fff"}">${esc(sid)}</b></td><td>${tag}<div class="mono muted" style="margin-top:4px">${esc(dec.path.join(" → "))}</div>
+      ${dec.shield_overrode ? `<div class="muted">🛡 PPO wanted ${esc(dec.policy_choice)}</div>` : ""}</td><td style="min-width:190px">${opts || '<span class="muted">no contacts in the next 2 h</span>'}</td></tr>`;
+  }).join("") || '<tr><td colspan="3" class="muted">waiting for S1 / S2 to come online…</td></tr>';
+}
+/* ---------------- demo script ---------------- */
+const HINTS = {
+  1: "Mission clock jumps to 90 s before the next ground-station pass. Watch AOS on the map: the satellite's stored bundles (📦) dump to the GS during the pass.",
+  2: "S2's Raspberry Pi replays the real ESA Mission-1 thermal-anomaly segment. Its on-board EmAD CNN flags it CRITICAL; the alert waits in DTN custody or relays, as EmRL decides.",
+  3: "GS↔S2 is jammed (95 % loss). EmRL re-routes S2's traffic over the S1↔S2 cross-link whenever S1 is in a pass: S2 → S1 → GS.",
+  4: "Baseline: each satellite only uses its own GS pass. With GS↔S2 jammed, S2's alerts are lost or delayed. Press ↺ to bring EmRL back.",
+  5: "S1 now reports an anomaly. AACR lowers its reliability as a relay, so EmRL stops routing S2's bundles through the suspect satellite and holds them instead.",
+  6: "Links cleared, EmRL policy on, counters reset.",
+};
+async function demo(step, btn) {
+  if (step === 1) await skipPass();
+  if (step === 2) await inject("S2");
+  if (step === 3) { await setPolicy("emrl"); await jam("GS", "S2", true); }
+  if (step === 4) { await setPolicy("direct"); await jam("GS", "S2", true); await inject("S2"); }
+  if (step === 5) { await setPolicy("emrl"); await inject("S1"); }
+  if (step === 6) { for (const [a, b] of [["GS", "S1"], ["GS", "S2"], ["S1", "S2"]]) await api("/api/routing/link", {a, b, jammed: false});
+    await setPolicy("emrl"); ROUT = await api("/api/routing/reset_stats", {}); renderRouting();
+    document.querySelectorAll(".demo button").forEach(b => b.classList.remove("done")); }
+  if (step !== 6) btn.classList.add("done");
+  $("demoHint").innerHTML = `<b>Step ${step === 6 ? "↺" : step}.</b> ${HINTS[step]}`;
+}
+
+async function setPolicy(p) { ROUT = await api("/api/routing/policy", {policy: p}); renderRouting(); toast(p === "emrl" ? "EmRL routing engaged" : "Baseline: always wait for own GS pass"); }
+async function jam(a, b, j) { ROUT = await api("/api/routing/link", {a, b, jammed: j}); renderRouting(); toast(`${a}↔${b} ${j ? "jammed (95% loss)" : "clear"}`); }
+async function inject(sid) { const r = await api(`/api/nodes/${sid}/inject`, {}); toast(r.ok ? `${sid}: ESA thermal anomaly injected (30 s)` : `${sid}: ${r.error || "inject failed"}`); }
+async function skipPass() { const r = await api("/api/sim/skip", {}); if (r.plan) PLAN = r.plan; await loadSim(); await loadTracks(); toast(r.next_aos ? "Skipped to 90 s before AOS " + hm(r.next_aos) + " UTC" : "No upcoming pass in plan"); }
+document.querySelectorAll("#speedChips .chip").forEach(c => c.onclick = async () => { await api("/api/sim/mode", {mode: c.dataset.m}); toast("Mission clock: " + c.textContent); });
+
+/* ---------------- map ---------------- */
+let MW = 0, MH = 0;
+const X = lon => (lon + 180) / 360 * MW, Y = lat => (90 - lat) / 180 * MH;
+function trackPos(sid, t) {
+  const tr = TRACKS && TRACKS[sid]; if (!tr) { const s = SIMST && SIMST.sats[sid]; return s ? {lat: s.lat, lon: s.lon} : null; }
+  const f = (t - tr.t0) / tr.step, i = Math.floor(f);
+  if (i < 0 || i >= tr.lat.length - 1) { const s = SIMST && SIMST.sats[sid]; return s ? {lat: s.lat, lon: s.lon} : null; }
+  const a = f - i; let l0 = tr.lon[i], l1 = tr.lon[i + 1]; if (l1 - l0 > 180) l1 -= 360; if (l0 - l1 > 180) l1 += 360;
+  let lon = l0 + (l1 - l0) * a; if (lon > 180) lon -= 360; if (lon < -180) lon += 360;
+  return {lat: tr.lat[i] + (tr.lat[i + 1] - tr.lat[i]) * a, lon};
+}
+function polyline(ctx, pts) {  // break at the antimeridian
+  ctx.beginPath(); let prev = null;
+  for (const p of pts) { if (!prev || Math.abs(p.lon - prev.lon) > 180) ctx.moveTo(X(p.lon), Y(p.lat)); else ctx.lineTo(X(p.lon), Y(p.lat)); prev = p; }
+  ctx.stroke();
+}
+function circlePts(lat, lon, radDeg) {
+  const out = [], la = lat * Math.PI / 180, lo = lon * Math.PI / 180, d = radDeg * Math.PI / 180;
+  for (let k = 0; k <= 72; k++) { const b = k / 72 * 2 * Math.PI;
+    const la2 = Math.asin(Math.sin(la) * Math.cos(d) + Math.cos(la) * Math.sin(d) * Math.cos(b));
+    const lo2 = lo + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(la), Math.cos(d) - Math.sin(la) * Math.sin(la2));
+    out.push({lat: la2 * 180 / Math.PI, lon: ((lo2 * 180 / Math.PI + 540) % 360) - 180}); }
+  return out;
+}
+function drawMap() {
+  const cv = $("map"), ctx = cv.getContext("2d"), dpr = devicePixelRatio;
+  const w = cv.clientWidth; MW = w; MH = w / 2;
+  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(w / 2 * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = ctx.createLinearGradient(0, 0, 0, MH); g.addColorStop(0, "#08182b"); g.addColorStop(1, "#06111f");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, MW, MH);
+  ctx.strokeStyle = "#ffffff0d"; ctx.lineWidth = 1;
+  for (let lo = -150; lo <= 150; lo += 30) { ctx.beginPath(); ctx.moveTo(X(lo), 0); ctx.lineTo(X(lo), MH); ctx.stroke(); }
+  for (let la = -60; la <= 60; la += 30) { ctx.beginPath(); ctx.moveTo(0, Y(la)); ctx.lineTo(MW, Y(la)); ctx.stroke(); }
+  ctx.fillStyle = "#16324c"; ctx.strokeStyle = "#2d5a80"; ctx.lineWidth = .8;
+  for (const ring of LAND) { ctx.beginPath(); ring.forEach(([lo, la], i) => i ? ctx.lineTo(X(lo), Y(la)) : ctx.moveTo(X(lo), Y(la))); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+  if (!SIMST) { requestAnimationFrame(drawMap); return; }
+  const t = simNow(), now = performance.now();
+  // night side (terminator from the subsolar point, extrapolated with Earth rotation)
+  const dec = SIMST.subsolar.lat * Math.PI / 180, sl = SIMST.subsolar.lon - (t - SIMST.t) * 360 / 86400;
+  for (const [alpha, off] of [[0.22, 6], [0.3, 0]]) {
+    ctx.fillStyle = `rgba(0, 4, 12, ${alpha})`; ctx.beginPath();
+    for (let px = 0; px <= MW; px += 3) { const lon = px / MW * 360 - 180;
+      let lt = Math.atan(-Math.cos((lon - sl) * Math.PI / 180) / Math.tan(dec)) * 180 / Math.PI + (dec < 0 ? off : -off);
+      ctx.rect(px, dec < 0 ? 0 : Y(lt), 3, dec < 0 ? Y(lt) : MH - Y(lt)); }
+    ctx.fill();
+  }
+  // sun
+  const sunLon = ((sl + 540) % 360) - 180;
+  ctx.fillStyle = "#fde68a"; ctx.shadowColor = "#fbbf24"; ctx.shadowBlur = 18;
+  ctx.beginPath(); ctx.arc(X(sunLon), Y(SIMST.subsolar.lat), 7, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
+  // GS + its visibility circle (where a satellite must be to see it)
+  const gs = SIMST.gs, gx = X(gs.lon), gy = Y(gs.lat);
+  const fp = (SIMST.sats[SAT_IDS[0]] || {}).footprint_deg || 20;
+  ctx.setLineDash([4, 4]); ctx.strokeStyle = "#fbbf2477"; ctx.lineWidth = 1.2; polyline(ctx, circlePts(gs.lat, gs.lon, fp)); ctx.setLineDash([]);
+  // tracks + footprints
+  const pos = {};
+  for (const sid of SAT_IDS) {
+    const c = SATC[sid] || "#38bdf8", tr = TRACKS && TRACKS[sid], p = trackPos(sid, t); if (!p) continue; pos[sid] = p;
+    if (tr) { const past = [], fut = [];
+      tr.lat.forEach((la, i) => { const ti = tr.t0 + i * tr.step; (ti <= t ? past : fut).push({lat: la, lon: tr.lon[i]}); });
+      past.push(p); fut.unshift(p);
+      ctx.strokeStyle = c + "aa"; ctx.lineWidth = 2; polyline(ctx, past);
+      ctx.setLineDash([6, 6]); ctx.strokeStyle = c + "55"; ctx.lineWidth = 1.5; polyline(ctx, fut); ctx.setLineDash([]); }
+    const s = SIMST.sats[sid];
+    ctx.strokeStyle = c + "66"; ctx.fillStyle = c + "14"; ctx.lineWidth = 1;
+    const cp = circlePts(p.lat, p.lon, s.footprint_deg); polyline(ctx, cp);
+  }
+  // links
+  const dash = (now / 40) % 20, L = ROUT ? ROUT.links : {};
+  const link = (a, b, up, jammed, color) => {
+    const pa = a === "GS" ? {lat: gs.lat, lon: gs.lon} : pos[a], pb = b === "GS" ? {lat: gs.lat, lon: gs.lon} : pos[b];
+    if (!pa || !pb || Math.abs(pa.lon - pb.lon) > 180) return;
+    if (!up && !jammed) return;
+    ctx.save(); ctx.lineWidth = 2.5; ctx.strokeStyle = jammed ? "#f87171" : color; ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 10;
+    ctx.setLineDash(jammed ? [5, 6] : [10, 10]); ctx.lineDashOffset = jammed ? 0 : -dash;
+    ctx.globalAlpha = up ? 1 : 0.45;
+    ctx.beginPath(); ctx.moveTo(X(pa.lon), Y(pa.lat)); ctx.lineTo(X(pb.lon), Y(pb.lat)); ctx.stroke(); ctx.restore();
+    if (jammed) { ctx.fillStyle = "#f87171"; ctx.font = "bold 13px system-ui"; ctx.fillText("✕", (X(pa.lon) + X(pb.lon)) / 2 - 4, (Y(pa.lat) + Y(pb.lat)) / 2 + 4); }
+  };
+  for (const [key, ln] of Object.entries(SIMST.links || {})) {
+    const [a, b] = key.split("|"), jammed = !!(L[key] || {}).jammed;
+    link(a, b, ln.up, jammed && ln.up, a === "GS" ? "#34d399" : "#a78bfa");
+  }
+  // GS marker
+  const pulse = (now / 1000) % 2;
+  ctx.strokeStyle = `rgba(251,191,36,${1 - pulse / 2})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(gx, gy, 8 + pulse * 10, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#fbbf24"; ctx.beginPath(); ctx.moveTo(gx, gy - 8); ctx.lineTo(gx + 7, gy); ctx.lineTo(gx, gy + 8); ctx.lineTo(gx - 7, gy); ctx.closePath(); ctx.fill();
+  label(ctx, "GS", gx + 12, gy + 4, "#fbbf24");
+  // packets in flight along their path
+  for (let i = anims.length - 1; i >= 0; i--) {
+    const a = anims[i], age = (now - a.t) / 1400; const segs = a.path.length - 1;
+    if (age > segs) { anims.splice(i, 1); continue; }
+    const k = Math.floor(age), f = age - k, A = a.path[k], B = a.path[k + 1];
+    const pa = A === "GS" ? gs : pos[A], pb = B === "GS" ? gs : pos[B]; if (!pa || !pb || Math.abs(pa.lon - pb.lon) > 180) continue;
+    const x = X(pa.lon) + (X(pb.lon) - X(pa.lon)) * f, y = Y(pa.lat) + (Y(pb.lat) - Y(pa.lat)) * f;
+    const c = a.sev === "CRITICAL" ? "#f87171" : a.sev === "SUSPICIOUS" ? "#fbbf24" : "#e2e8f0";
+    ctx.fillStyle = c; ctx.shadowColor = c; ctx.shadowBlur = 14; ctx.beginPath(); ctx.arc(x, y, a.sev === "NORMAL" ? 3 : 5, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
+  }
+  // satellites
+  for (const sid of SAT_IDS) {
+    const p = pos[sid]; if (!p) continue; const c = SATC[sid] || "#38bdf8", x = X(p.lon), y = Y(p.lat);
+    const s = SIMST.sats[sid], f = FLEET[sid] || {}, alert = (SCORES[sid] || []).slice(-1)[0];
+    if (alert && alert.label === "CRITICAL") { ctx.strokeStyle = `rgba(248,113,113,${1 - pulse / 2})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 10 + pulse * 12, 0, Math.PI * 2); ctx.stroke(); }
+    ctx.save(); ctx.translate(x, y); ctx.shadowColor = c; ctx.shadowBlur = 16;
+    ctx.fillStyle = c; ctx.fillRect(-14, -3, 9, 6); ctx.fillRect(5, -3, 9, 6);      // solar panels
+    ctx.fillStyle = "#e2e8f0"; ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+    label(ctx, `${sid} · ${s.name.replace("IRIDIUM", "IRD")}${f.online ? "" : " (offline)"}`, x + 16, y - 8, c);
+  }
+  requestAnimationFrame(drawMap);
+}
+function label(ctx, text, x, y, color) {
+  ctx.font = "600 12px Segoe UI, system-ui"; const w = ctx.measureText(text).width;
+  ctx.fillStyle = "#050b14cc"; ctx.fillRect(x - 4, y - 12, w + 8, 17); ctx.fillStyle = color; ctx.fillText(text, x, y);
+}
+
+/* ---------------- contact-plan timeline ---------------- */
+function drawTimeline() {
+  const cv = $("timeline"), ctx = cv.getContext("2d"), dpr = devicePixelRatio;
+  const w = cv.clientWidth, h = 132;
+  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = h * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  if (!PLAN || !SIMST) { setTimeout(drawTimeline, 250); return; }
+  const t = simNow(), t0 = t - 1200, t1 = t + 4 * 3600, L = 92, R = w - 8;
+  const xs = tt => L + (tt - t0) / (t1 - t0) * (R - L);
+  const rows = [...SAT_IDS.map(s => ["GS|" + s, `${s} ↔ GS`]), ...(SAT_IDS.length > 1 ? [[[...SAT_IDS].slice(0, 2).sort().join("|"), `${SAT_IDS[0]} ↔ ${SAT_IDS[1]}`]] : [])];
+  ctx.font = "11px Segoe UI, system-ui";
+  for (let hh = Math.ceil(t0 / 1800) * 1800; hh < t1; hh += 1800) {
+    ctx.strokeStyle = "#ffffff10"; ctx.beginPath(); ctx.moveTo(xs(hh), 0); ctx.lineTo(xs(hh), h - 16); ctx.stroke();
+    ctx.fillStyle = "#6b8199"; ctx.fillText(hm(hh), xs(hh) - 14, h - 3);
+  }
+  const jams = ROUT ? ROUT.links : {};
+  rows.forEach(([key, name], i) => {
+    const y = 8 + i * 36;
+    ctx.fillStyle = "#9fb3c8"; ctx.fillText(name, 4, y + 15);
+    ctx.fillStyle = "#ffffff08"; ctx.fillRect(L, y + 2, R - L, 20);
+    const [a, b] = key.split("|"); const color = a === "GS" ? (SATC[b] || "#34d399") : "#a78bfa";
+    for (const wdw of (PLAN.windows[key] || [])) {
+      if (wdw.end < t0 || wdw.start > t1) continue;
+      const x0 = Math.max(L, xs(wdw.start)), x1 = Math.min(R, xs(wdw.end)); const active = t >= wdw.start && t <= wdw.end;
+      ctx.fillStyle = color + (active ? "ee" : "88"); ctx.shadowColor = color; ctx.shadowBlur = active ? 12 : 0;
+      ctx.beginPath(); ctx.roundRect(x0, y + 3, Math.max(3, x1 - x0), 18, 5); ctx.fill(); ctx.shadowBlur = 0;
+      if (wdw.peak != null && x1 - x0 > 40) { ctx.fillStyle = "#04111f"; ctx.font = "bold 10.5px Segoe UI"; ctx.fillText(`${hm(wdw.start)} · ${wdw.peak}°`, x0 + 5, y + 16); ctx.font = "11px Segoe UI"; }
+      else if (wdw.peak != null) { ctx.fillStyle = "#cbd5e1"; ctx.fillText(`${hm(wdw.start)} ${wdw.peak}°`, x1 + 4, y + 16); }
+    }
+    if ((jams[key] || {}).jammed) { ctx.fillStyle = "#f8717133"; ctx.fillRect(L, y + 2, R - L, 20); ctx.fillStyle = "#f87171"; ctx.fillText("JAMMED", R - 52, y + 16); }
+  });
+  ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(xs(t), 0); ctx.lineTo(xs(t), h - 16); ctx.stroke(); ctx.lineWidth = 1;
+  ctx.fillStyle = "#fbbf24"; ctx.fillText("NOW", xs(t) + 4, 10);
+  requestAnimationFrame(drawTimeline);
+}
+
+/* ---------------- boot ---------------- */
+loadAll().then(() => { renderSats(); renderRouting(); });
+connectWS();
+requestAnimationFrame(drawMap); requestAnimationFrame(drawTimeline);
+setInterval(loadTracks, 8000);
+setInterval(() => loadHistory().then(renderSats), 4000);
+setInterval(renderSats, 1000);
+setInterval(() => { const t = simNow(), d = new Date(t * 1000);
+  $("clk").textContent = hms(t);
+  $("clkd").textContent = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} UTC · mission time`; }, 200);
+</script>
+</body>
+</html>

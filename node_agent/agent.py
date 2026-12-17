@@ -410,6 +410,11 @@ def make_packet(feats, score, label):
                          **{k: feats[k] for k in EMAD_EVIDENCE if k in feats}),
         "model_version": _model_version,
     }
+    st = sim_state()
+    if st:  # mission time + orbital position at detection (on-board geotag)
+        body["t_sim"] = round(sim_now(), 1)
+        body["orbit"] = {"sat": st.get("name"), "lat": st.get("lat"), "lon": st.get("lon"),
+                         "alt_km": st.get("alt_km"), "sunlit": st.get("sunlit")}
     return envelope("knowledge_packet", body)
 
 
@@ -443,6 +448,93 @@ def send_to_ground(path, obj):
 RELAY_QUEUE = deque(maxlen=500)   # packets relayed for other nodes (DTN custody)
 ROUTE_STATS = {"direct": 0, "via_peer": 0, "held": 0, "relayed_for_peers": 0,
                "dropped_jammed": 0}
+
+
+# ---- orbit simulation uplink (GS -> satellite, 1 Hz, signed) --------------
+# The GS propagates this satellite's real orbit (SGP4) and sends its state:
+# position, sunlight, battery, which links have a contact *now* (GS pass,
+# cross-link) and the current EmRL route. In this mode every bundle is held in
+# DTN custody and only moves when its EmRL next hop has a real contact.
+
+SIM = {"state": None, "rx": 0.0}
+DTN_QUEUE = deque(maxlen=3000)    # (packet, path) bundles in custody
+DTN_RATE = 6                      # bundles per link per 0.5 s tick
+_sim_links_prev = {}
+
+
+def sim_state():
+    st = SIM["state"]
+    return st if st is not None and time.time() - SIM["rx"] < 10 else None
+
+
+def sim_now():
+    st = SIM["state"] or {}
+    return float(st.get("t", time.time())) + (time.time() - SIM["rx"]) * float(st.get("speed", 1.0))
+
+
+def on_sim_uplink(body):
+    SIM["state"], SIM["rx"] = body, time.time()
+    if body.get("routing") is not None:
+        with LOCK:
+            CFG["routing"] = body["routing"]
+    for peer, ln in (body.get("links") or {}).items():
+        up = bool(ln.get("up"))
+        if _sim_links_prev.get(peer) is not None and _sim_links_prev[peer] != up:
+            log(f"{'AOS' if up else 'LOS'} {CFG['node_id']}<->{peer} "
+                f"({body.get('name')} lat {body.get('lat')} lon {body.get('lon')})")
+        _sim_links_prev[peer] = up
+
+
+def dtn_enqueue(pkt, path, urgent=False):
+    if urgent:
+        DTN_QUEUE.appendleft((pkt, path))
+    else:
+        DTN_QUEUE.append((pkt, path))
+
+
+def dtn_step():
+    """Move bundles along the EmRL next hop when that link has a contact."""
+    st = sim_state()
+    if not st or not DTN_QUEUE:
+        return
+    routing = CFG.get("routing") or {}
+    nh = routing.get("next_hop")
+    links = st.get("links") or {}
+    me = CFG["node_id"]
+    if nh in (None, "HOLD") or not links.get(nh, {}).get("up"):
+        return
+    sent, kept = 0, deque()
+    while DTN_QUEUE and sent < DTN_RATE:
+        pkt, path = DTN_QUEUE.popleft()
+        if nh in path:                      # never bounce a bundle back
+            kept.append((pkt, path))
+            continue
+        if nh == "GS":
+            ok = send_to_ground(f"/ingest/packet?path={','.join(path)}", pkt)
+            key = "direct"
+        else:
+            try:
+                http_post(f"http://{links[nh]['addr']}/relay",
+                          {"from": me, "pkt": pkt, "path": path}, timeout=3)
+                ok, key = True, "via_peer"
+            except Exception:
+                ok = False
+        if not ok:
+            kept.append((pkt, path))
+            break
+        ROUTE_STATS[key] += 1
+        sent += 1
+    while kept:
+        DTN_QUEUE.appendleft(kept.pop())
+
+
+def dtn_loop():
+    while True:
+        try:
+            dtn_step()
+        except Exception as e:
+            log(f"dtn error: {e}")
+        time.sleep(0.5)
 
 
 def emrl_routing():
@@ -482,6 +574,11 @@ def deliver_via_route(pkt, routing):
 
 def route_packet(pkt, label):
     """Severity-based delivery per steps 5-7 (EmRL route when pushed by GS)."""
+    if sim_state():                   # near-real orbit mode: DTN custody
+        if CFG["role"].startswith("CLUSTER_HEAD"):
+            CH.ingest(pkt)
+        dtn_enqueue(pkt, [CFG["node_id"]], urgent=(label != "NORMAL"))
+        return "custody (DTN)"
     routing = emrl_routing()
     if routing:
         if CFG["role"].startswith("CLUSTER_HEAD"):
@@ -724,8 +821,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/relay":             # EmRL: DTN relay toward the GS
             pkt, src = body.get("pkt") or {}, str(body.get("from", ""))
-            if not check_envelope(pkt):
+            if not check_envelope(pkt, max_age_s=6 * 3600):
                 return self._json({"ok": False, "error": "bad signature"}, 403)
+            st = sim_state()
+            if st:                            # custody transfer over the cross-link
+                ln = (st.get("links") or {}).get(src, {})
+                if not ln.get("up") or (ln.get("jammed") and random.random() > 0.05):
+                    ROUTE_STATS["dropped_jammed"] += 1   # no contact / jammed: lost
+                    return self._json({"ok": True})
+                ROUTE_STATS["relayed_for_peers"] += 1
+                path = [str(x) for x in (body.get("path") or [src])] + [CFG["node_id"]]
+                dtn_enqueue(pkt, path, urgent=pkt.get("body", {}).get("prediction") != "NORMAL")
+                return self._json({"ok": True, "custody": CFG["node_id"]})
             if link_jammed(src, CFG["node_id"]) and random.random() > 0.05:
                 ROUTE_STATS["dropped_jammed"] += 1   # emulated loss on jammed ISL
                 return self._json({"ok": True})
@@ -744,6 +851,10 @@ class Handler(BaseHTTPRequestHandler):
         if not check_envelope(body):
             return self._json({"ok": False, "error": "signature check failed"}, 403)
         cmd = body.get("body", {})
+
+        if self.path == "/sim":               # orbit state + EmRL route from GS
+            on_sim_uplink(cmd)
+            return self._json({"ok": True, "queue": len(DTN_QUEUE)})
 
         if self.path == "/config":            # live role/peer/threshold change
             with LOCK:
@@ -812,7 +923,10 @@ def heartbeat_loop():
                 "agent_port": CFG["agent_port"],
                 "inference": dict(LAST_RESULT), "counts": dict(INFER_COUNTS),
                 "route": {"next_hop": (emrl_routing() or {}).get("next_hop"),
-                          "stats": dict(ROUTE_STATS), "relay_queue": len(RELAY_QUEUE)},
+                          "stats": dict(ROUTE_STATS), "relay_queue": len(RELAY_QUEUE),
+                          "dtn_queue": len(DTN_QUEUE),
+                          "dtn_urgent": sum(1 for p, _ in list(DTN_QUEUE)
+                                            if p.get("body", {}).get("prediction") != "NORMAL")},
                 "emad": {"model": _model_info.get("name"),
                          "replay": bool(REPLAY and REPLAY.ok),
                          "last": {k: LAST_RESULT.get(k) for k in
@@ -839,7 +953,7 @@ def main():
         f"esa_replay={'yes' if REPLAY and REPLAY.ok else (REPLAY.err if REPLAY else 'no file')}")
     MODELS_DIR.mkdir(exist_ok=True)
     load_model()
-    for fn in (telemetry_loop, heartbeat_loop, fusion_loop):
+    for fn in (telemetry_loop, heartbeat_loop, fusion_loop, dtn_loop):
         threading.Thread(target=fn, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", int(CFG["agent_port"])), Handler)
     log(f"agent HTTP API on :{CFG['agent_port']}")

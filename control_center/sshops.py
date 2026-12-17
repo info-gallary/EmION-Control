@@ -138,6 +138,15 @@ def deploy_agent(host: str, user: str, port: int, config: dict,
         py = ".venv/bin/python" if ("VENV_OK" in venv_out or "VENV_READY" in venv_out) \
             else "python3"
 
+        # autostart at boot (user crontab: no sudo needed)
+        py_abs = f"{remote_dir}/.venv/bin/python" if py != "python3" else "/usr/bin/python3"
+        cron_line = (f"@reboot sleep 20 && cd {remote_dir} && {py_abs} {remote_dir}/agent.py "
+                     f">> {remote_dir}/agent.log 2>&1")
+        cron_cmd = (f"(crontab -l 2>/dev/null | grep -v 'EmION/.*/agent.py'; "
+                    f"echo '{cron_line}') | crontab -")
+        _, stdout, _ = cli.exec_command(cron_cmd, timeout=15)
+        stdout.read()
+
         # restart agent detached; log to agent.log
         cmd = (f"pkill -f '{AGENT_PATTERN}' 2>/dev/null; sleep 1; cd {remote_dir} && "
                f"(nohup {py} {remote_dir}/agent.py > agent.log 2>&1 < /dev/null &) ; "

@@ -70,7 +70,14 @@ SHIELD_MIN_RELIABILITY = 0.2
 POTENTIAL_DISCOUNT = 0.9
 
 MODEL_CANDIDATES = [
+    # main EmRL policy first: on the S1/S2 Iridium pair it relays over the
+    # cross-link during the neighbour's pass; the real-TLE fine-tune never
+    # used the cross-link there (see docs/DEMO_GS_S1_S2.md). Override with
+    # EMION_EMRL_MODEL=emrl_tle_ft_k16.onnx
+    *([HOME / "models" / __import__("os").environ["EMION_EMRL_MODEL"]]
+      if __import__("os").environ.get("EMION_EMRL_MODEL") else []),
     HOME / "models" / "emrl_actor_k16.onnx",
+    HOME / "models" / "emrl_tle_ft_k16.onnx",
     HOME / "emrl_actor_k16.onnx",
 ]
 
@@ -108,15 +115,17 @@ class ContactPlan:
 
     def delivery_potential_to(self, dest: int) -> dict[int, float]:
         """Analytic reachability encoder: value iteration of
-        P(u) = max_c rel(c) * gamma * P(v), P(dest) = 1."""
+        P(u) = max_c rel(c) * gamma * P(v) / (1 + wait_c / 1800 s), P(dest) = 1."""
         pot = {i: 0.0 for i in range(self.n_nodes)}
         pot[dest] = 1.0
+        now = getattr(self, "now", None)
         for _ in range(self.n_nodes + 1):
             changed = False
             for c in self.contacts:
                 if c.sender == dest:
                     continue
-                v = c.reliability * POTENTIAL_DISCOUNT * pot[c.receiver]
+                wait = max(0.0, c.start_time - now) if now is not None else 0.0
+                v = c.reliability * POTENTIAL_DISCOUNT * pot[c.receiver] / (1.0 + wait / 1800.0)
                 if v > pot[c.sender] + 1e-9:
                     pot[c.sender] = v
                     changed = True
@@ -207,31 +216,55 @@ class EmRLRouter:
             s[key] = s.get(key, 0) + 1
 
     # -- contact plan --------------------------------------------------------
-    def build_plan(self, nodes: list[dict], health: dict[str, float]):
-        """nodes: fleet dicts (online Pis); health: node_id -> anomaly score."""
+    def build_plan(self, nodes: list[dict], health: dict[str, float], sim=None):
+        """nodes: fleet dicts (online Pis); health: node_id -> anomaly score.
+
+        With `sim` (OrbitSim) the contacts are the real SGP4 contact windows
+        (GS passes, S1-S2 cross-link) within the next 2 h of mission time,
+        expressed as seconds-of-day like EmRL's 24 h episodes. Without it every
+        link is an always-on contact (bench mode)."""
         names = [GS_ID] + sorted(n["node_id"] for n in nodes)
         idx = {n: i for i, n in enumerate(names)}
         trust = {n["node_id"]: float(n.get("trust", 1.0)) for n in nodes}
-        now = (time.time() - self.t0) % SIM_DURATION
+
+        def rel(a, b):
+            if b == GS_ID:
+                node_rel = 1.0
+            else:  # AACR: a suspect receiver is an unreliable relay
+                score = float(health.get(b, 0.0) or 0.0)
+                node_rel = max(0.02, (1.0 - score)) * max(0.05, trust.get(b, 1.0))
+            return round(self.link_reliability(a, b) * node_rel, 4)
+
+        def contact(a, b, start, end):
+            ground_link = GS_ID in (a, b)
+            return Contact(sender=idx[a], receiver=idx[b], start_time=start, end_time=end,
+                           data_rate=1_000_000.0 if ground_link else 2_000_000.0,
+                           energy_cost=1.0 if ground_link else 0.5, reliability=rel(a, b))
+
         contacts = []
-        for a in names:
-            for b in names:
-                if a == b:
+        if sim is None:
+            now = (time.time() - self.t0) % SIM_DURATION
+            for a in names:
+                for b in names:
+                    if a != b:
+                        contacts.append(contact(a, b, now, now + 3600.0))
+        else:
+            t = sim.now()
+            now = t % SIM_DURATION
+            for key, wins in sim.plan.items():
+                a, b = key.split("|")
+                if a not in idx or b not in idx:
                     continue
-                ground_link = GS_ID in (a, b)
-                link_rel = self.link_reliability(a, b)
-                if b == GS_ID:
-                    node_rel = 1.0
-                else:  # AACR: a suspect receiver is an unreliable relay
-                    score = float(health.get(b, 0.0) or 0.0)
-                    node_rel = max(0.02, (1.0 - score)) * max(0.05, trust.get(b, 1.0))
-                contacts.append(Contact(
-                    sender=idx[a], receiver=idx[b],
-                    start_time=now, end_time=now + 3600.0,
-                    data_rate=1_000_000.0 if ground_link else 2_000_000.0,
-                    energy_cost=1.0 if ground_link else 0.5,
-                    reliability=round(link_rel * node_rel, 4)))
-        return names, idx, ContactPlan(contacts, len(names)), now
+                for w in wins:
+                    if w["end"] <= t or w["start"] > t + 7200.0:
+                        continue
+                    st = now + max(0.0, w["start"] - t)
+                    en = now + (w["end"] - t)
+                    contacts.append(contact(a, b, st, en))
+                    contacts.append(contact(b, a, st, en))
+        plan = ContactPlan(contacts, len(names))
+        plan.now = now
+        return names, idx, plan, now
 
     def _obs(self, plan: ContactPlan, node: int, dest: int, now: float):
         """Mirror of EmRL PPORoutingAdapter._build_obs (K = 16)."""
@@ -285,9 +318,9 @@ class EmRLRouter:
         return probs
 
     # -- main entry --------------------------------------------------------
-    def compute(self, nodes: list[dict], health: dict[str, float]) -> dict:
+    def compute(self, nodes: list[dict], health: dict[str, float], sim=None) -> dict:
         online = [n for n in nodes if n.get("online") and n.get("role") != "GROUND"]
-        names, idx, plan, now = self.build_plan(online, health)
+        names, idx, plan, now = self.build_plan(online, health, sim)
         hosts = {n["node_id"]: f"{n['host']}:{n['agent_port']}" for n in online}
         decisions = {}
         for n in online:
@@ -305,11 +338,13 @@ class EmRLRouter:
                 # end-to-end reliability: this contact x the relay's onward potential
                 onward = 1.0 if c.receiver == 0 else pot.get(c.receiver, 0.0) / POTENTIAL_DISCOUNT
                 options.append({"id": rid, "p": round(probs[k], 4),
+                                "wait_s": round(max(0.0, c.start_time - now), 0),
+                                "window_s": round(c.end_time - max(c.start_time, now), 0),
                                 "reliability": c.reliability,
                                 "path_reliability": round(c.reliability * onward, 4),
                                 "potential": round(pot.get(c.receiver, 0.0), 4),
                                 "addr": "ground" if rid == GS_ID else hosts.get(rid)})
-            options.sort(key=lambda o: -o["p"])
+            options.sort(key=lambda o: (-o["p"], o["wait_s"]))
             p_hold, p_drop = probs[K], probs[K + 1]
             best = options[0] if options else None
             policy_choice = "HOLD" if best is None or p_hold > best["p"] else best["id"]
@@ -326,7 +361,8 @@ class EmRLRouter:
                 o["shielded"] = o not in allowed
             path = [nid] + ([next_hop] if next_hop != "HOLD" else ["(hold)"])
             if next_hop not in (GS_ID, "HOLD"):
-                path.append(GS_ID)  # relay forwards straight to ground
+                path.append(GS_ID)  # the relay carries it on to the ground
+            chosen = next((o for o in options if o["id"] == next_hop), None)
             decisions[nid] = {
                 "policy": "emrl", "next_hop": next_hop,
                 "route": [{"id": o["id"], "addr": o["addr"], "p": o["p"]}
@@ -336,6 +372,7 @@ class EmRLRouter:
                 "options": options, "p_hold": round(p_hold, 4),
                 "p_drop": round(p_drop, 4), "path": path,
                 "potential": round(pot.get(idx[nid], 0.0), 4),
+                "wait_s": chosen["wait_s"] if chosen else None,
             }
         with self.lock:
             self.decisions = decisions

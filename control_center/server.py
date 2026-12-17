@@ -16,7 +16,10 @@ from collections import deque
 from pathlib import Path
 
 from fastapi import FastAPI, Request, UploadFile, File, Form, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+import concurrent.futures
+import ipaddress
+import os
 
 from . import discovery, models_registry, security, sshops
 from .emrl_router import ROUTER, GS_ID
@@ -25,6 +28,30 @@ from .history import HISTORY
 
 app = FastAPI(title="EmION-RPi Swarm Control Center")
 fleet = Fleet()
+
+# ---------------------------------------------------------------------------
+# The GUI and every control API open on the Ground Station machine only.
+# Remote hosts (the Pis) may only use the agent-facing endpoints.
+# Set EMION_GUI_ALLOW_REMOTE=1 to allow viewing from another machine.
+# ---------------------------------------------------------------------------
+AGENT_PATHS = ("/ingest/", "/api/models/download/")
+ALLOW_REMOTE_GUI = os.environ.get("EMION_GUI_ALLOW_REMOTE") == "1"
+
+
+def _is_local(host: str | None) -> bool:
+    try:
+        return host is not None and ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in ("localhost", "testclient")
+
+
+@app.middleware("http")
+async def gs_only(request: Request, call_next):
+    if not ALLOW_REMOTE_GUI and not request.url.path.startswith(AGENT_PATHS) \
+            and not _is_local(request.client.host if request.client else None):
+        return JSONResponse({"error": "the EmION GUI is available on the Ground Station only"},
+                            status_code=403)
+    return await call_next(request)
 
 STATIC_DIR = Path(__file__).parent / "static"
 EVENTS: deque = deque(maxlen=400)
@@ -43,6 +70,12 @@ def local_ip() -> str:
     --advertise-host 192.168.137.1 (the hotspot address) there."""
     if ADVERTISE_HOST:
         return ADVERTISE_HOST
+    try:  # prefer the Windows Mobile Hotspot address when this machine hosts it
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if info[4][0].startswith("192.168.137."):
+                return info[4][0]
+    except OSError:
+        pass
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
@@ -137,8 +170,21 @@ def sync_cluster(cluster: str) -> dict:
 # ---------------------------------------------------------------------------
 
 @app.get("/")
+async def mission():
+    return FileResponse(STATIC_DIR / "mission.html")
+
+
+@app.get("/ops")
 async def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/static/{name}")
+async def static_file(name: str):
+    path = STATIC_DIR / Path(name).name
+    if not path.exists() or path.suffix not in (".json", ".js", ".css", ".svg", ".png"):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(path)
 
 
 @app.get("/api/fleet")
@@ -398,23 +444,33 @@ async def ingest_heartbeat(req: Request):
 
 
 @app.post("/ingest/packet")
-async def ingest_packet(req: Request, via: str | None = None, hop: str | None = None):
+async def ingest_packet(req: Request, via: str | None = None, hop: str | None = None,
+                        path: str | None = None):
     env = await req.json()
-    if not security.check_envelope(env):
+    if not security.check_envelope(env, max_age_s=6 * 3600):
         await broadcast("event", {"type": "packet_rejected",
                                   "detail": "invalid signature/stale packet"})
         return JSONResponse({"ok": False}, status_code=403)
     body = env["body"]
     src = body.get("source", "")
-    last_hop = via or hop or src
+    hops = [h for h in (path or "").split(",") if h] or \
+        ([src] + ([via] if via else []))
+    last_hop = hops[-1] if hops else (hop or src)
+    # physics: the last hop must have a real (SGP4) contact with the GS right now
+    if SIM is not None and not SIM.link_up(last_hop, GS_ID, grace_s=3 * SIM.speed):
+        ROUTER.count(src, "lost")
+        return {"ok": False, "dropped": "no contact"}
     # emulated jammed link into the GS: silent loss, like a real RF link
     if ROUTER.should_drop(last_hop, GS_ID):
         ROUTER.count(src, "lost")
         return {"ok": False, "dropped": True}
     ROUTER.count(src, "delivered")
-    if via:
+    if len(hops) > 1:
         ROUTER.count(src, "relayed")
-    body = dict(body, path=[src] + ([via] if via else []) + [GS_ID])
+    extra = {"path": hops + [GS_ID]}
+    if SIM is not None and body.get("t_sim"):
+        extra["latency_s"] = round(max(0.0, SIM.now() - float(body["t_sim"])), 0)
+    body = dict(body, **extra)
     PACKETS.append(body)
     label = body.get("prediction")
     if label in ("SUSPICIOUS", "CRITICAL"):
@@ -498,47 +554,155 @@ def _node_health() -> dict:
             for n, pts in snap["scores"].items()}
 
 
-def _push_routes() -> dict:
+SIM = None                      # OrbitSim, created at startup
+SIM_ERROR = ""
+SAT_IDS = [x.strip() for x in os.environ.get("EMION_SAT_IDS", "S1,S2").split(",") if x.strip()]
+_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+_SIM_STATE: dict = {}
+
+
+def _init_sim():
+    global SIM, SIM_ERROR
+    try:
+        from .orbit_sim import OrbitSim
+        SIM = OrbitSim(SAT_IDS, refresh_tle=os.environ.get("EMION_TLE_REFRESH", "1") == "1")
+        print(f"  Orbit sim: {SIM.names} (TLE: {SIM.tle_source}) over {SIM.gs['name']}")
+    except Exception as e:  # noqa: BLE001
+        SIM_ERROR = f"{type(e).__name__}: {e}"
+        print("  Orbit sim disabled:", SIM_ERROR)
+
+
+def _sim_push(node_id: str, body: dict):
+    try:
+        agent_http(fleet.get(node_id), "/sim", body, True, 1.5)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sim_tick() -> dict:
     nodes = fleet.all()
-    ROUTER.compute(nodes, _node_health())
-    pushed = {}
+    health = _node_health()
+    if SIM is None:
+        ROUTER.compute(nodes, health)
+        for d in nodes:  # bench mode: classic signed route push
+            if d["online"] and ROUTER.needs_push(d["node_id"]):
+                cfg = ROUTER.agent_routing_config(d["node_id"])
+                if not _sim_push(d["node_id"], {"routing": cfg}):
+                    ROUTER.last_pushed.pop(d["node_id"], None)
+        return {}
+    SIM.auto_speed()
+    SIM.maybe_refresh_plan()
+    st = SIM.state()
+    ROUTER.compute(nodes, health, SIM)
+    hosts = {d["node_id"]: f"{d['host']}:{d['agent_port']}" for d in nodes}
+    jams = ROUTER.link_table()
+    futures = []
     for d in nodes:
-        if not d["online"] or not ROUTER.needs_push(d["node_id"]):
+        sid = d["node_id"]
+        if not d["online"] or sid not in st["sats"]:
             continue
-        cfg = ROUTER.agent_routing_config(d["node_id"])
+        sat = st["sats"][sid]
+        links = {GS_ID: {"up": sat["gs_contact"],
+                         "jammed": bool(jams.get(ROUTER.link_key(GS_ID, sid), {}).get("jammed"))}}
+        for other in SAT_IDS:
+            if other != sid:
+                key = "|".join(sorted((sid, other)))
+                links[other] = {"up": st["links"].get(key, {}).get("up", False),
+                                "jammed": bool(jams.get(key, {}).get("jammed")),
+                                "addr": hosts.get(other)}
+        body = {"sat": sid, "name": sat["name"], "t": st["t"], "speed": st["speed"],
+                "lat": sat["lat"], "lon": sat["lon"], "alt_km": sat["alt_km"],
+                "sunlit": sat["sunlit"], "battery": sat["battery"],
+                "elev_gs": sat["elev_gs"], "links": links,
+                "routing": ROUTER.agent_routing_config(sid)}
+        futures.append(_POOL.submit(_sim_push, sid, body))
+    for f in futures:
         try:
-            agent_http(fleet.get(d["node_id"]), "/config", {"routing": cfg}, True, 4)
-            pushed[d["node_id"]] = cfg["next_hop"]
-        except Exception as e:  # noqa: BLE001
-            ROUTER.last_pushed.pop(d["node_id"], None)  # retry next round
-            pushed[d["node_id"]] = f"push failed: {e}"
-    return pushed
+            f.result(timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+    return st
 
 
-async def routing_loop():
-    prev = {}
+async def sim_loop():
+    await asyncio.to_thread(_init_sim)
+    prev_hops, prev_links = {}, {}
     while True:
+        t0 = time.time()
         try:
-            pushed = await asyncio.to_thread(_push_routes)
+            st = await asyncio.to_thread(_sim_tick)
+            _SIM_STATE.clear()
+            _SIM_STATE.update(st)
             snap = ROUTER.snapshot()
-            hops = {k: v["next_hop"] for k, v in snap["decisions"].items()}
-            for nid, hop in hops.items():
-                if prev.get(nid) != hop:
-                    HISTORY.add_log("emrl_route", nid,
-                                    f"next hop -> {hop} ({snap['policy']})", "info")
+            for nid, dec in snap["decisions"].items():
+                if prev_hops.get(nid) != dec["next_hop"]:
+                    HISTORY.add_log("emrl_route", nid, f"next hop -> {dec['next_hop']}", "info")
                     await broadcast("event", {"type": "emrl_route", "node": nid,
-                                              "detail": f"next hop -> {hop} "
-                                                        f"path {' → '.join(snap['decisions'][nid]['path'])}"})
-            prev = hops
-            await broadcast("routing", snap)
+                                              "detail": f"next hop → {dec['next_hop']} "
+                                                        f"({' → '.join(dec['path'])})"})
+                prev_hops[nid] = dec["next_hop"]
+            for key, ln in (st.get("links") or {}).items():
+                if key in prev_links and prev_links[key] != ln["up"]:
+                    a, b = key.split("|")
+                    kind = "AOS" if ln["up"] else "LOS"
+                    label = f"{kind} {a}↔{b}" + (f" · {st['sats'][b]['name']}" if a == GS_ID else " (cross-link)")
+                    HISTORY.add_log(kind, b if a == GS_ID else None, label, "info")
+                    await broadcast("event", {"type": kind, "node": b if a == GS_ID else "",
+                                              "detail": label})
+                prev_links[key] = ln["up"]
+            await broadcast("sim", {"state": st, "routing": snap,
+                                    "fleet": {d["node_id"]: {
+                                        "online": d["online"], "host": d["host"],
+                                        "telemetry": d.get("telemetry", {}),
+                                        "route": d.get("route", {}), "emad": d.get("emad", {}),
+                                        "model_version": d.get("model_version"),
+                                        "trust": d.get("trust")} for d in fleet.all()}})
         except Exception as e:  # noqa: BLE001
-            print("routing loop error:", e)
-        await asyncio.sleep(3)
+            print("sim loop error:", e)
+        await asyncio.sleep(max(0.2, 1.0 - (time.time() - t0)))
 
 
 @app.on_event("startup")
-async def _start_routing():
-    asyncio.create_task(routing_loop())
+async def _start_sim():
+    asyncio.create_task(sim_loop())
+
+
+@app.get("/api/sim")
+async def get_sim():
+    if SIM is None:
+        return {"enabled": False, "error": SIM_ERROR or "starting"}
+    return {"enabled": True, "state": _SIM_STATE or SIM.state(), "plan": SIM.plan_snapshot(),
+            "sat_ids": SAT_IDS}
+
+
+@app.get("/api/sim/tracks")
+async def get_tracks():
+    if SIM is None:
+        return {}
+    return await asyncio.to_thread(SIM.ground_tracks)
+
+
+@app.post("/api/sim/mode")
+async def set_sim_mode(req: Request):
+    b = await req.json()
+    if SIM is None:
+        return JSONResponse({"error": "sim not running"}, status_code=409)
+    try:
+        SIM.set_mode(b.get("mode", "auto"))
+    except ValueError:
+        return JSONResponse({"error": "mode must be auto, 1x, 10x, 60x or 300x"}, status_code=400)
+    await broadcast("event", {"type": "clock", "detail": f"mission clock {SIM.mode}"})
+    return {"mode": SIM.mode, "speed": SIM.speed}
+
+
+@app.post("/api/sim/skip")
+async def skip_pass():
+    if SIM is None:
+        return JSONResponse({"error": "sim not running"}, status_code=409)
+    aos = await asyncio.to_thread(SIM.skip_to_next_pass)
+    await broadcast("event", {"type": "clock", "detail": "skipped to 90 s before next AOS"})
+    return {"next_aos": aos, "plan": SIM.plan_snapshot()}
 
 
 @app.get("/api/routing")
@@ -576,6 +740,9 @@ async def reset_routing_stats():
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    if not ALLOW_REMOTE_GUI and not _is_local(ws.client.host if ws.client else None):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     _ws_clients.add(ws)
     try:
