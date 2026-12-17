@@ -1,7 +1,7 @@
 [project]
 name = "emion-rpi"
-version = "1.1.0"
-description = "Ground-station GUI to control a Raspberry Pi 5 swarm — Algorithm XIV (ONNX local-global knowledge sharing) with EmION/EmAD/EmRL integration"
+version = "2.0.0"
+description = "EmION Raspberry Pi satellite-constellation testbed: Ground Station (SGP4 orbits, EmRL routing, Mission Control) and satellite agent (EmAD ONNX, DTN)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -15,7 +15,7 @@ dependencies = [
     # EmRL policy (ONNX) runs on the Ground Station
     "onnxruntime>=1.17",
     "numpy>=1.26",
-    # SGP4 orbit simulation of S1/S2
+    # SGP4 orbit simulation of the constellation
     "sgp4>=2.22",
 ]
 

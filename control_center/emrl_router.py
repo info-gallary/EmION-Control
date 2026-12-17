@@ -72,7 +72,7 @@ POTENTIAL_DISCOUNT = 0.9
 MODEL_CANDIDATES = [
     # main EmRL policy first: on the S1/S2 Iridium pair it relays over the
     # cross-link during the neighbour's pass; the real-TLE fine-tune never
-    # used the cross-link there (see docs/DEMO_GS_S1_S2.md). Override with
+    # used the cross-link there (see docs/DEMO_RUNBOOK.md). Override with
     # EMION_EMRL_MODEL=emrl_tle_ft_k16.onnx
     *([HOME / "models" / __import__("os").environ["EMION_EMRL_MODEL"]]
       if __import__("os").environ.get("EMION_EMRL_MODEL") else []),

@@ -8,7 +8,7 @@ cd /d "%~dp0"
 
 echo.
 echo   =====================================================
-echo     EmION Ground Station  -  S1 / S2 satellite demo
+echo     EmION Ground Station  -  Raspberry Pi satellite-constellation testbed
 echo   =====================================================
 echo.
 
@@ -62,7 +62,7 @@ exit /b 1
 echo [3/4] Windows Firewall rule for ports 8000 + 8801-8830 (virtual satellites) ...
 netsh advfirewall firewall show rule name=EmION_GS_8000_8830 >nul 2>&1
 if not errorlevel 1 goto start
-echo        a Windows admin prompt appears once - click Yes so S1 and S2 can reach the GS
+echo        a Windows admin prompt appears once - click Yes so the satellites can reach the GS
 powershell -NoProfile -Command "Start-Process netsh -Verb RunAs -Wait -ArgumentList 'advfirewall firewall add rule name=EmION_GS_8000_8830 dir=in action=allow protocol=TCP localport=8000,8801-8830 profile=any'"
 
 :start

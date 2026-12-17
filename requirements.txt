@@ -5,7 +5,7 @@ python-multipart>=0.0.9
 paramiko>=3.4
 onnxruntime>=1.17   # EmRL routing policy on the GS
 numpy>=1.26
-sgp4>=2.22          # near-real orbits (Iridium-NEXT TLEs) for S1/S2
+sgp4>=2.22          # near-real orbits (Iridium-NEXT TLEs) for the constellation
 
 # Optional, only for exporting EmAD models to ONNX on this machine:
 #   pip install torch onnx

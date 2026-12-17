@@ -9,7 +9,7 @@ import webbrowser
 
 
 def main():
-    ap = argparse.ArgumentParser(description="EmION-RPi Swarm Control Center")
+    ap = argparse.ArgumentParser(description="EmION Ground Station")
     ap.add_argument("--host", default="0.0.0.0", help="bind address (default all interfaces)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true", help="don't open the GUI")
@@ -27,7 +27,7 @@ def main():
         threading.Timer(1.5, webbrowser.open,
                         args=(f"http://127.0.0.1:{args.port}",)).start()
 
-    print(f"\n  EmION-RPi Swarm Control Center")
+    print(f"\n  EmION Ground Station")
     print(f"  GUI:            http://127.0.0.1:{args.port}")
     print(f"  Swarm address:  {server.server_base()}  (agents report here)\n")
     uvicorn.run(server.app, host=args.host, port=args.port, log_level="warning")

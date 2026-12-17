@@ -1,4 +1,6 @@
-# EmION · Raspberry Pi satellite-constellation testbed
+# Demo runbook · EmION satellite-constellation testbed
+
+Setup from scratch: [SETUP_GUIDE.md](SETUP_GUIDE.md).
 
 Project guide: **Pimal Khanpara** · **DRDO-funded project** with **Nirma University**.
 Built on EmION (DTN / ION scenarios), EmRL (learned DTN routing) and EmAD (on-board anomaly detection)
@@ -10,7 +12,7 @@ on the GS. The GUI opens on the GS only.
 
 ## Fresh setup (any laptop)
 
-1. Clone: `git clone -b gs-s1-s2-demo https://github.com/info-gallary/EmION-Control.git GS`.
+1. Clone: `git clone https://github.com/info-gallary/EmION-Control.git GS`.
 2. Run `EmION_GS.bat`. On first start it installs the bundled models (`control_center/bundled_models/`)
    and creates a new swarm key in `data/`.
 3. In Mission Control: **Add a satellite → 🔍 Scan hotspot**, pick each Pi, enter its SSH
