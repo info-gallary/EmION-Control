@@ -1,0 +1,17 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!-- EmION custom scenario format (docs/scenario_format.md in github.com/info-gallary/emion).
+     Nodes map to the testbed satellites in order: n1 -> S1, n2 -> S2, ...
+     Here n1-n2 share a WLAN (one ISL) and n2-n3, n3-n4 are scheduled links:
+     a 4-satellite relay chain S1 - S2 - S3 - S4. -->
+<scenario name="Custom Relay" wlan_range="175" wlan_rate="900000" wlan_owlt="1">
+  <nodes>
+    <node id="1" x="100" y="120" wlan="true" />
+    <node id="2" x="220" y="120" wlan="true" />
+    <node id="3" x="360" y="120" />
+    <node id="4" x="500" y="120" />
+  </nodes>
+  <links>
+    <link from="2" to="3" rate="750000" delay="4" />
+    <link from="3" to="4" rate="750000" delay="4" />
+  </links>
+</scenario>

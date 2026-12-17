@@ -21,10 +21,11 @@ import concurrent.futures
 import ipaddress
 import os
 
-from . import discovery, models_registry, security, sshops
+from . import discovery, models_registry, security, sshops, virtual_nodes
 from .emrl_router import ROUTER, GS_ID
 from .fleet import Fleet, ROLES
 from .history import HISTORY
+from .topology import TOPOLOGY, natural_key
 
 app = FastAPI(title="EmION-RPi Swarm Control Center")
 fleet = Fleet()
@@ -456,6 +457,8 @@ async def ingest_packet(req: Request, via: str | None = None, hop: str | None = 
     hops = [h for h in (path or "").split(",") if h] or \
         ([src] + ([via] if via else []))
     last_hop = hops[-1] if hops else (hop or src)
+    if src not in sat_ids():
+        return {"ok": False, "dropped": "node is parked (not in the constellation)"}
     # physics: the last hop must have a real (SGP4) contact with the GS right now
     if SIM is not None and not SIM.link_up(last_hop, GS_ID, grace_s=3 * SIM.speed):
         ROUTER.count(src, "lost")
@@ -556,20 +559,36 @@ def _node_health() -> dict:
 
 SIM = None                      # OrbitSim, created at startup
 SIM_ERROR = ""
-SAT_IDS = [x.strip() for x in os.environ.get("EMION_SAT_IDS", "S1,S2").split(",") if x.strip()]
 _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 _SIM_STATE: dict = {}
+CONSTELLATION_REV = [0]         # bumped on every node / topology change
+
+
+def sat_ids() -> list[str]:
+    """The simulated constellation: every active, non-ground node of the fleet."""
+    return sorted((d["node_id"] for d in fleet.all()
+                   if d.get("active", True) and d["role"] != "GROUND"), key=natural_key)
 
 
 def _init_sim():
     global SIM, SIM_ERROR
     try:
         from .orbit_sim import OrbitSim
-        SIM = OrbitSim(SAT_IDS, refresh_tle=os.environ.get("EMION_TLE_REFRESH", "1") == "1")
+        SIM = OrbitSim(sat_ids(), refresh_tle=os.environ.get("EMION_TLE_REFRESH", "1") == "1",
+                       topology=TOPOLOGY)
         print(f"  Orbit sim: {SIM.names} (TLE: {SIM.tle_source}) over {SIM.gs['name']}")
     except Exception as e:  # noqa: BLE001
         SIM_ERROR = f"{type(e).__name__}: {e}"
         print("  Orbit sim disabled:", SIM_ERROR)
+
+
+def _constellation_changed():
+    """Re-plan after a node joined/left or the topology changed (thread)."""
+    if SIM is not None:
+        if not SIM.set_sat_ids(sat_ids()):
+            SIM.recompute_plan()
+    ROUTER.last_pushed.clear()
+    CONSTELLATION_REV[0] += 1
 
 
 def _sim_push(node_id: str, body: dict):
@@ -582,15 +601,19 @@ def _sim_push(node_id: str, body: dict):
 
 def _sim_tick() -> dict:
     nodes = fleet.all()
+    ids = sat_ids()
+    nodes = [d for d in nodes if d["node_id"] in ids]
     health = _node_health()
     if SIM is None:
-        ROUTER.compute(nodes, health)
+        ROUTER.compute(nodes, health, isl_edges=TOPOLOGY.edges(ids))
         for d in nodes:  # bench mode: classic signed route push
             if d["online"] and ROUTER.needs_push(d["node_id"]):
                 cfg = ROUTER.agent_routing_config(d["node_id"])
                 if not _sim_push(d["node_id"], {"routing": cfg}):
                     ROUTER.last_pushed.pop(d["node_id"], None)
         return {}
+    if SIM.set_sat_ids(ids):            # a node joined / left (e.g. auto-registered)
+        CONSTELLATION_REV[0] += 1
     SIM.auto_speed()
     SIM.maybe_refresh_plan()
     st = SIM.state()
@@ -605,12 +628,13 @@ def _sim_tick() -> dict:
         sat = st["sats"][sid]
         links = {GS_ID: {"up": sat["gs_contact"],
                          "jammed": bool(jams.get(ROUTER.link_key(GS_ID, sid), {}).get("jammed"))}}
-        for other in SAT_IDS:
-            if other != sid:
-                key = "|".join(sorted((sid, other)))
-                links[other] = {"up": st["links"].get(key, {}).get("up", False),
-                                "jammed": bool(jams.get(key, {}).get("jammed")),
-                                "addr": hosts.get(other)}
+        for key, ln in st["links"].items():   # every ISL of the designed topology
+            a, b = key.split("|")
+            if GS_ID in (a, b) or sid not in (a, b):
+                continue
+            other = b if a == sid else a
+            links[other] = {"up": ln["up"], "jammed": bool(jams.get(key, {}).get("jammed")),
+                            "addr": hosts.get(other)}
         body = {"sat": sid, "name": sat["name"], "t": st["t"], "speed": st["speed"],
                 "lat": sat["lat"], "lon": sat["lon"], "alt_km": sat["alt_km"],
                 "sunlit": sat["sunlit"], "battery": sat["battery"],
@@ -623,6 +647,23 @@ def _sim_tick() -> dict:
         except Exception:  # noqa: BLE001
             pass
     return st
+
+
+def _fleet_view() -> dict:
+    return {d["node_id"]: {
+        "online": d["online"], "host": d["host"], "agent_port": d["agent_port"],
+        "telemetry": d.get("telemetry", {}), "route": d.get("route", {}),
+        "emad": d.get("emad", {}), "model_version": d.get("model_version"),
+        "trust": d.get("trust"), "active": d.get("active", True),
+        "virtual": d.get("virtual", False), "ssh_user": d.get("ssh_user"),
+        "deployed": d.get("deployed")} for d in fleet.all()}
+
+
+def _topology_view() -> dict:
+    ids = sat_ids()
+    return dict(TOPOLOGY.snapshot(ids), sat_ids=ids, rev=CONSTELLATION_REV[0],
+                orbits=(SIM.plan_snapshot().get("pair", {}) if SIM else {}),
+                planes=(SIM.plan_snapshot().get("planes", {}) if SIM else {}))
 
 
 async def sim_loop():
@@ -651,13 +692,8 @@ async def sim_loop():
                     await broadcast("event", {"type": kind, "node": b if a == GS_ID else "",
                                               "detail": label})
                 prev_links[key] = ln["up"]
-            await broadcast("sim", {"state": st, "routing": snap,
-                                    "fleet": {d["node_id"]: {
-                                        "online": d["online"], "host": d["host"],
-                                        "telemetry": d.get("telemetry", {}),
-                                        "route": d.get("route", {}), "emad": d.get("emad", {}),
-                                        "model_version": d.get("model_version"),
-                                        "trust": d.get("trust")} for d in fleet.all()}})
+            await broadcast("sim", {"state": st, "routing": snap, "fleet": _fleet_view(),
+                                    "topology": _topology_view()})
         except Exception as e:  # noqa: BLE001
             print("sim loop error:", e)
         await asyncio.sleep(max(0.2, 1.0 - (time.time() - t0)))
@@ -665,7 +701,213 @@ async def sim_loop():
 
 @app.on_event("startup")
 async def _start_sim():
+    await asyncio.to_thread(_restart_virtual_nodes)
     asyncio.create_task(sim_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_virtual():
+    await asyncio.to_thread(virtual_nodes._stop_all)
+
+
+# ---------------------------------------------------------------------------
+# constellation builder: available nodes, virtual satellites, topology
+# ---------------------------------------------------------------------------
+
+NODE_ID_RE = __import__("re").compile(r"^[A-Za-z][A-Za-z0-9_-]{0,15}$")
+TOPO_EXAMPLES = Path(__file__).parent / "topologies"
+
+
+def _virtual_config(node) -> dict:
+    cfg = agent_config(node)
+    cfg["ground_url"] = f"http://127.0.0.1:{SERVER_PORT}"
+    cfg["heartbeat_interval_s"] = 3.0
+    return cfg
+
+
+def _restart_virtual_nodes():
+    for d in fleet.all():
+        if d.get("virtual"):
+            n = fleet.get(d["node_id"])
+            n.host = local_ip()   # the hotspot address may have changed
+            try:
+                print("  Virtual satellite:", virtual_nodes.start(n.node_id, n.agent_port,
+                                                                    _virtual_config(n)))
+            except Exception as e:  # noqa: BLE001
+                print(f"  Virtual satellite {n.node_id} failed: {e}")
+    fleet.save()
+
+
+def _next_sat_id() -> str:
+    used = {d["node_id"] for d in fleet.all()}
+    i = 1
+    while f"S{i}" in used:
+        i += 1
+    return f"S{i}"
+
+
+async def _constellation_event(detail: str, node: str = ""):
+    await asyncio.to_thread(_constellation_changed)
+    HISTORY.add_log("constellation", node or None, detail, "info")
+    await broadcast("event", {"type": "constellation", "node": node, "detail": detail})
+
+
+@app.get("/api/constellation")
+async def get_constellation():
+    examples = sorted(p.name for p in TOPO_EXAMPLES.glob("*.xml"))
+    return {"fleet": _fleet_view(), "topology": _topology_view(), "examples": examples,
+            "next_id": _next_sat_id(), "gs_host": local_ip()}
+
+
+@app.post("/api/constellation/add")
+async def constellation_add(req: Request):
+    """Add a satellite: a Raspberry Pi (optionally deployed over SSH now) or a
+    virtual satellite that runs the same agent on the GS."""
+    b = await req.json()
+    kind = b.get("kind", "pi")
+    nid = (b.get("node_id") or _next_sat_id()).strip()
+    if not NODE_ID_RE.match(nid):
+        return JSONResponse({"error": "node id: letter first, then letters/digits/_/-, max 16"},
+                            status_code=400)
+    existing = fleet.get(nid)
+    if existing and existing.virtual != (kind == "virtual"):
+        return JSONResponse({"error": f"{nid} already exists"}, status_code=409)
+    if kind == "virtual":
+        used = {d["agent_port"] for d in fleet.all()} | {SERVER_PORT}
+        port = existing.agent_port if existing else virtual_nodes.free_port(used)
+        node = fleet.add(host=local_ip(), node_id=nid, ssh_user="-", agent_port=port,
+                         role="NODE", cluster=b.get("cluster", "cluster-1"))
+        node.virtual, node.active, node.deployed = True, True, True
+        fleet.save()
+        try:
+            detail = await asyncio.to_thread(virtual_nodes.start, nid, port,
+                                             _virtual_config(node))
+        except Exception as e:  # noqa: BLE001
+            detail = f"failed to start: {e}"
+        await _constellation_event(f"{nid} joined (virtual satellite on the GS) · {detail}", nid)
+        return {"ok": True, "node": node.to_dict(), "detail": detail}
+    host = (b.get("host") or "").strip()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not __import__("re").match(r"^[A-Za-z0-9.-]{1,253}$", host):
+            return JSONResponse({"error": "enter the Pi's IP address"}, status_code=400)
+    node = fleet.add(host=host, node_id=nid, ssh_user=b.get("ssh_user") or "moss",
+                     ssh_port=int(b.get("ssh_port") or 22), agent_port=int(b.get("agent_port") or 8800),
+                     role="NODE", cluster=b.get("cluster", "cluster-1"))
+    node.active, node.virtual = True, False
+    fleet.save()
+    detail = "registered; deploy the agent with a password, or run setup on the Pi"
+    ok = True
+    if b.get("deploy"):
+        try:
+            res = await asyncio.to_thread(sshops.deploy_agent, node.host, node.ssh_user,
+                                          node.ssh_port, agent_config(node), b.get("password"))
+        except sshops.SSHError as e:
+            res = {"ok": False, "detail": str(e)}
+        ok = bool(res.get("ok"))
+        node.deployed = ok
+        fleet.save()
+        detail = ("agent deployed · " if ok else "deploy failed · ") + str(res.get("detail", ""))[-300:]
+    await _constellation_event(f"{nid} joined (Raspberry Pi @ {host}) · "
+                               f"{'deployed' if node.deployed else 'waiting for agent'}", nid)
+    return {"ok": ok, "node": node.to_dict(), "detail": detail}
+
+
+@app.post("/api/constellation/{node_id}/active")
+async def constellation_active(node_id: str, req: Request):
+    b = await req.json()
+    n = fleet.set_active(node_id, bool(b.get("active")))
+    if not n:
+        return JSONResponse({"error": "unknown node"}, status_code=404)
+    await _constellation_event(f"{node_id} {'joined' if n.active else 'left'} the constellation",
+                               node_id)
+    return {"ok": True, "node": n.to_dict()}
+
+
+@app.delete("/api/constellation/{node_id}")
+async def constellation_remove(node_id: str):
+    n = fleet.get(node_id)
+    if not n:
+        return JSONResponse({"error": "unknown node"}, status_code=404)
+    if n.virtual:
+        await asyncio.to_thread(virtual_nodes.remove, node_id)
+    fleet.remove(node_id)
+    await _constellation_event(f"{node_id} removed"
+                               + ("" if n.virtual else " (a running Pi agent re-appears as available)"),
+                               node_id)
+    return {"ok": True}
+
+
+@app.get("/api/topology")
+async def get_topology():
+    return _topology_view()
+
+
+@app.post("/api/topology/preset")
+async def topology_preset(req: Request):
+    b = await req.json()
+    try:
+        TOPOLOGY.set_preset(b.get("mode", "orbital"), sat_ids())
+    except ValueError:
+        return JSONResponse({"error": "unknown preset"}, status_code=400)
+    await _constellation_event(f"topology preset: {TOPOLOGY.mode}")
+    return _topology_view()
+
+
+@app.post("/api/topology/edge")
+async def topology_edge(req: Request):
+    b = await req.json()
+    a, c = str(b.get("a")), str(b.get("b"))
+    ids = sat_ids()
+    if a == c or a not in ids or c not in ids:
+        return JSONResponse({"error": "pick two satellites of the constellation"}, status_code=400)
+    TOPOLOGY.toggle_edge(a, c, ids)
+    on = sorted((a, c), key=natural_key) in TOPOLOGY.edges(ids)
+    await _constellation_event(f"ISL {a}↔{c} {'added' if on else 'removed'}")
+    return _topology_view()
+
+
+@app.post("/api/topology/gating")
+async def topology_gating(req: Request):
+    b = await req.json()
+    try:
+        TOPOLOGY.set_gating(b.get("gating", "geometry"))
+    except ValueError:
+        return JSONResponse({"error": "gating must be geometry or always"}, status_code=400)
+    await _constellation_event("ISL contacts: " + ("SGP4 geometry (line of sight ≤ 5000 km)"
+                                                   if TOPOLOGY.isl_gating == "geometry"
+                                                   else "scheduled (always on, EmION-style)"))
+    return _topology_view()
+
+
+@app.post("/api/topology/import")
+async def topology_import(req: Request):
+    """EmION scenario XML: {"example": "<file in topologies/>"} or
+    {"xml": "<scenario ...>", "filename": "..."}"""
+    b = await req.json()
+    if b.get("example"):
+        path = TOPO_EXAMPLES / Path(str(b["example"])).name
+        if not path.exists() or path.suffix != ".xml":
+            return JSONResponse({"error": "unknown example"}, status_code=404)
+        text, fname = path.read_text(encoding="utf-8"), path.name
+    else:
+        text, fname = str(b.get("xml", "")), Path(str(b.get("filename") or "scenario.xml")).name
+    if len(text) > 2_000_000:
+        return JSONResponse({"error": "file too large"}, status_code=413)
+    try:
+        res = TOPOLOGY.import_xml(text, fname, sat_ids())
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"could not read EmION scenario: {e}"}, status_code=400)
+    if b.get("gating") in ("geometry", "always"):
+        TOPOLOGY.set_gating(b["gating"])
+    note = ""
+    if res["unmapped"]:
+        note = f" · {len(res['unmapped'])} scenario node(s) need more satellites: " \
+               + ", ".join(res["unmapped"][:6])
+    await _constellation_event(f"topology imported from {fname} ({res['scenario']}): "
+                               f"{len(res['edges'])} ISL(s){note}")
+    return dict(_topology_view(), imported=res)
 
 
 @app.get("/api/sim")
@@ -673,7 +915,7 @@ async def get_sim():
     if SIM is None:
         return {"enabled": False, "error": SIM_ERROR or "starting"}
     return {"enabled": True, "state": _SIM_STATE or SIM.state(), "plan": SIM.plan_snapshot(),
-            "sat_ids": SAT_IDS}
+            "sat_ids": SIM.sat_ids, "topology": _topology_view()}
 
 
 @app.get("/api/sim/tracks")

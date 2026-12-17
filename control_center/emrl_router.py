@@ -216,11 +216,12 @@ class EmRLRouter:
             s[key] = s.get(key, 0) + 1
 
     # -- contact plan --------------------------------------------------------
-    def build_plan(self, nodes: list[dict], health: dict[str, float], sim=None):
+    def build_plan(self, nodes: list[dict], health: dict[str, float], sim=None,
+                   isl_edges: list[list[str]] | None = None):
         """nodes: fleet dicts (online Pis); health: node_id -> anomaly score.
 
         With `sim` (OrbitSim) the contacts are the real SGP4 contact windows
-        (GS passes, S1-S2 cross-link) within the next 2 h of mission time,
+        (GS passes, topology ISLs) within the next 2 h of mission time,
         expressed as seconds-of-day like EmRL's 24 h episodes. Without it every
         link is an always-on contact (bench mode)."""
         names = [GS_ID] + sorted(n["node_id"] for n in nodes)
@@ -244,10 +245,15 @@ class EmRLRouter:
         contacts = []
         if sim is None:
             now = (time.time() - self.t0) % SIM_DURATION
+            allowed = None if isl_edges is None else {tuple(sorted(e)) for e in isl_edges}
             for a in names:
                 for b in names:
-                    if a != b:
-                        contacts.append(contact(a, b, now, now + 3600.0))
+                    if a == b:
+                        continue
+                    if GS_ID not in (a, b) and allowed is not None \
+                            and tuple(sorted((a, b))) not in allowed:
+                        continue  # not an ISL of the designed topology
+                    contacts.append(contact(a, b, now, now + 3600.0))
         else:
             t = sim.now()
             now = t % SIM_DURATION
@@ -318,9 +324,10 @@ class EmRLRouter:
         return probs
 
     # -- main entry --------------------------------------------------------
-    def compute(self, nodes: list[dict], health: dict[str, float], sim=None) -> dict:
+    def compute(self, nodes: list[dict], health: dict[str, float], sim=None,
+                isl_edges: list[list[str]] | None = None) -> dict:
         online = [n for n in nodes if n.get("online") and n.get("role") != "GROUND"]
-        names, idx, plan, now = self.build_plan(online, health, sim)
+        names, idx, plan, now = self.build_plan(online, health, sim, isl_edges)
         hosts = {n["node_id"]: f"{n['host']}:{n['agent_port']}" for n in online}
         decisions = {}
         for n in online:
@@ -359,9 +366,7 @@ class EmRLRouter:
                 next_hop = allowed[0]["id"]
             for o in options:
                 o["shielded"] = o not in allowed
-            path = [nid] + ([next_hop] if next_hop != "HOLD" else ["(hold)"])
-            if next_hop not in (GS_ID, "HOLD"):
-                path.append(GS_ID)  # the relay carries it on to the ground
+            path = [nid]  # filled in below by following every node's next hop
             chosen = next((o for o in options if o["id"] == next_hop), None)
             decisions[nid] = {
                 "policy": "emrl", "next_hop": next_hop,
@@ -374,6 +379,20 @@ class EmRLRouter:
                 "potential": round(pot.get(idx[nid], 0.0), 4),
                 "wait_s": chosen["wait_s"] if chosen else None,
             }
+        # multi-hop path: follow each relay's own EmRL next hop (custody chain)
+        for nid, d in decisions.items():
+            path, cur = [nid], nid
+            for _ in range(len(decisions) + 1):
+                nh = decisions.get(cur, {}).get("next_hop", "HOLD")
+                if nh == GS_ID:
+                    path.append(GS_ID)
+                    break
+                if nh == "HOLD" or nh in path or nh not in decisions:
+                    path.append("(hold)")
+                    break
+                path.append(nh)
+                cur = nh
+            d["path"] = path
         with self.lock:
             self.decisions = decisions
         return decisions

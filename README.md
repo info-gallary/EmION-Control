@@ -476,3 +476,13 @@ Agent-side API (port `8800` on each Pi): `GET /status`, `POST /packet`,
 | Model push says `test inference failed` | The ONNX input shape doesn't match the 6-feature telemetry vector — export with `--input-shape 1,6` or adapt `FEATURE_ORDER` in `agent.py` |
 | Pi has no onnxruntime | Fine — agent falls back to the built-in heuristic scorer; `pip install onnxruntime numpy` on the Pi to enable real inference |
 | Port 8000/8800 busy | `python -m control_center --port 9000`; agent port is per-node in Add-node dialog |
+
+## Credits
+
+* Project guide: **Pimal Khanpara**
+* **DRDO-funded project** with **Nirma University**
+* Built on [EmION](https://github.com/info-gallary/emion), [EmRL](https://github.com/info-gallary/EmRL)
+  and [EmAD](https://github.com/info-gallary/EmAD). Topology examples in `control_center/topologies/`
+  come from EmION (MIT License).
+* Satellite-constellation testbed runbook: [docs/DEMO_GS_S1_S2.md](docs/DEMO_GS_S1_S2.md)
+

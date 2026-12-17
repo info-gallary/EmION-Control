@@ -152,6 +152,43 @@
               font-size: 12.3px; color: var(--ink2); min-height: 36px; }
   .stat { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
   .stat .kv { background: #ffffff06; border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px; }
+
+  /* constellation builder */
+  .cons { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 1500px) { .cons { grid-template-columns: 1fr; } }
+  #topo { width: 100%; height: 310px; display: block; border-radius: 12px; border: 1px solid var(--line);
+          background: radial-gradient(circle at 50% 50%, #10294a 0%, #081526 62%, #060f1c 100%); }
+  .tools { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  select, input.in { font: inherit; font-size: 12.5px; color: var(--ink); background: #0b1626; border: 1px solid var(--line2);
+                     border-radius: 8px; padding: 6px 9px; min-width: 0; }
+  input.in:focus, select:focus { outline: none; border-color: var(--cyan); box-shadow: 0 0 0 3px #38bdf822; }
+  h3 { font-size: 10.5px; color: var(--muted); letter-spacing: .12em; text-transform: uppercase; margin: 0 0 8px; font-weight: 700; }
+  .nodes { display: flex; flex-direction: column; gap: 6px; max-height: 236px; overflow-y: auto; padding-right: 2px; }
+  .nrow { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto auto auto; gap: 8px; align-items: center;
+          padding: 6px 8px; border: 1px solid var(--line); border-radius: 10px; background: #ffffff05; }
+  .nrow.parked { opacity: .62; }
+  .nrow .nb { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; font-weight: 800;
+              font-size: 11.5px; color: #04111f; }
+  .nrow .nm2 { font-weight: 700; font-size: 13px; } .nrow .sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sw { position: relative; width: 36px; height: 20px; border-radius: 999px; background: #ffffff14; border: 1px solid var(--line2);
+        cursor: pointer; transition: .15s; flex: none; padding: 0; }
+  .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--ink2); transition: .15s; }
+  .sw.on { background: #34d39940; border-color: var(--green); } .sw.on::after { left: 18px; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .x { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 15px; padding: 2px 4px; border-radius: 6px; }
+  .x:hover { color: var(--red); background: #f8717118; }
+  .addf { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+  .addbox { margin-top: 12px; padding: 10px; border-radius: 12px; border: 1px dashed var(--line2); background: #38bdf808; }
+  #addMsg { margin-top: 6px; font-size: 12px; color: var(--ink2); min-height: 16px; }
+  .hidden { display: none !important; }
+  .sat.compact .grid, .sat.compact .spark, .sat.compact .emad .cls { display: none; }
+  .sat.compact .emad { grid-template-columns: 76px 1fr; padding: 4px 14px; }
+  .sat .badge { cursor: pointer; }
+  footer { margin: 0 18px 18px; padding: 12px 16px; border-radius: 14px; border: 1px solid var(--line);
+           background: linear-gradient(90deg, #0e1c2ecc, #1a1030cc); display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+           font-size: 12.5px; color: var(--ink2); }
+  footer b { color: var(--ink); } footer .sep { color: #ffffff30; }
+  footer .org { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+                border: 1px solid var(--line2); background: #ffffff08; color: var(--ink); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -182,13 +219,55 @@
     <div class="card" id="mapWrap">
       <canvas id="map"></canvas>
       <div class="nextev"><div class="muted" id="nextLbl">next event</div><div class="big" id="nextVal">–</div><div class="muted" id="nextReal"></div></div>
-      <div class="maplegend">
-        <span><i style="background:var(--s1)"></i>S1 track</span>
-        <span><i style="background:var(--s2)"></i>S2 track</span>
-        <span><i style="background:var(--green)"></i>GS downlink (in pass)</span>
-        <span><i style="background:var(--violet)"></i>S1↔S2 cross-link</span>
-        <span><i style="background:var(--red)"></i>jammed</span>
-        <span>◐ night side · ☀ subsolar point</span>
+      <div class="maplegend" id="legend"></div>
+    </div>
+
+    <div class="card" id="consCard">
+      <div class="hd"><h2>Constellation builder</h2><span class="muted" id="topoSrc"></span><span class="spacer"></span>
+        <div class="chips" id="gateChips" title="how an inter-satellite link (ISL) of the topology gets a contact">
+          <button class="chip" data-g="geometry" title="ISL has a contact only with line of sight and range ≤ 5000 km (SGP4)">🛰 SGP4 geometry</button>
+          <button class="chip" data-g="always" title="every designed ISL is a scheduled, always-on contact (EmION scenario style)">🔗 Scheduled</button></div>
+      </div>
+      <div class="bd cons">
+        <div>
+          <div class="tools" style="margin-top:0">
+            <span class="muted">Topology</span>
+            <div class="chips" id="presetChips">
+              <button class="chip" data-p="orbital" title="any pair may link; orbital geometry decides">Orbital</button>
+              <button class="chip" data-p="line" title="S1 – S2 – … – SN">Line</button>
+              <button class="chip" data-p="ring" title="line + SN – S1">Ring</button>
+              <button class="chip" data-p="star" title="S1 is the hub">Star</button>
+              <button class="chip" data-p="mesh" title="every pair">Mesh</button>
+              <button class="chip" data-p="custom" disabled title="click two satellites in the graph to add / remove an ISL">Custom</button>
+            </div>
+          </div>
+          <canvas id="topo"></canvas>
+          <div class="muted" id="topoInfo" style="margin-top:6px">Click two satellites to add or remove an inter-satellite link.</div>
+          <div class="tools">
+            <select id="exSel" title="EmION scenario examples (github.com/info-gallary/emion)"></select>
+            <button class="btn sm" onclick="loadExample()">Load EmION example</button>
+            <label class="btn sm" title="EmION custom or CORE-style scenario XML; node i → satellite i">⬆ Import EmION XML<input type="file" id="xmlFile" accept=".xml,text/xml" hidden></label>
+          </div>
+        </div>
+        <div>
+          <h3>Available nodes</h3>
+          <div class="nodes" id="nodeList"></div>
+          <div class="addbox">
+            <h3>Add a satellite</h3>
+            <div class="chips" id="kindChips" style="display:inline-flex">
+              <button class="chip on" data-k="pi">🍓 Raspberry Pi 5</button>
+              <button class="chip" data-k="virtual" title="runs the same agent (EmAD + DTN) as a process on this GS">💻 Virtual (on GS)</button></div>
+            <div class="addf">
+              <input class="in" id="aId" placeholder="S3" title="node id (S1, S2, …)" maxlength="16">
+              <input class="in pi" id="aHost" placeholder="Pi IP · 192.168.137.x">
+              <input class="in pi" id="aUser" placeholder="ssh user" value="moss">
+              <input class="in pi" id="aPw" type="password" placeholder="SSH password (used once)" autocomplete="new-password">
+            </div>
+            <label class="pi muted" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="aDeploy" checked> deploy the agent over SSH now (EmAD model + ESA replay)</label>
+            <div class="tools" style="margin-bottom:0"><button class="btn" id="aBtn" onclick="addNode()">＋ Add to constellation</button></div>
+            <div id="addMsg"></div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -239,14 +318,23 @@
     </div>
   </div>
 </main>
+<footer>
+  <span>🛰 <b>EmION</b> · Raspberry Pi satellite-constellation testbed</span><span class="sep">|</span>
+  <span>Project guide: <b>Pimal Khanpara</b></span><span class="sep">|</span>
+  <span class="org">DRDO-funded project</span><span class="org">Nirma University</span><span class="sep">|</span>
+  <span class="muted">built on EmION · EmRL · EmAD (github.com/info-gallary)</span>
+</footer>
 <div class="toast" id="toast"></div>
 
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[<>&"]/g, c => ({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));
-const SATC = {S1: "#38bdf8", S2: "#f472b6", S3: "#34d399", S4: "#fbbf24"};
-let SIMST = null, RECV = 0, PLAN = null, TRACKS = null, ROUT = null, FLEET = {}, SAT_IDS = ["S1", "S2"];
+const PALETTE = ["#38bdf8", "#f472b6", "#2dd4bf", "#fb923c", "#a3e635", "#e879f9", "#60a5fa", "#fda4af", "#fde047", "#5eead4", "#c4b5fd", "#fdba74"];
+const SC = sid => { const i = SAT_IDS.indexOf(sid); return i < 0 ? "#64748b" : PALETTE[i % PALETTE.length]; };
+let SIMST = null, RECV = 0, PLAN = null, TRACKS = null, ROUT = null, FLEET = {}, SAT_IDS = [];
+let TOPO = null, CONS_REV = null, SEL = null, ADDKIND = "pi", NODES_HTML = "", HOVER = null;
+const EXPANDED = new Set();
 let SCORES = {}, LAND = [], FEEDF = "all";
 const anims = [];
 
@@ -268,13 +356,15 @@ async function api(path, body) {
 /* ---------------- data loading ---------------- */
 async function loadAll() {
   try { LAND = await (await fetch("/static/world_land.json")).json(); } catch (e) { LAND = []; }
-  await Promise.all([loadSim(), loadTracks(), loadRouting(), loadHistory(), loadEvents()]);
+  await Promise.all([loadSim(), loadTracks(), loadRouting(), loadHistory(), loadEvents(), loadConstellation()]);
 }
 async function loadSim() {
   const r = await api("/api/sim");
   if (!r.enabled) { $("planInfo").textContent = "orbit sim: " + (r.error || "starting…"); return; }
-  SAT_IDS = r.sat_ids; PLAN = r.plan; onSimState(r.state);
-  $("planInfo").textContent = `${Object.entries(PLAN.pair).map(([k, v]) => k + " = " + v).join(" · ")} · elevation mask ${PLAN.elev_mask_deg}° · ISL ≤ ${PLAN.isl_max_km} km`;
+  SAT_IDS = r.sat_ids; PLAN = r.plan; if (r.topology) { TOPO = r.topology; CONS_REV = TOPO.rev; } onSimState(r.state);
+  const n = SAT_IDS.length, planes = new Set(Object.values(PLAN.planes || {}));
+  $("planInfo").textContent = `${n} satellite${n === 1 ? "" : "s"} on real Iridium-NEXT orbits (${planes.size} plane${planes.size === 1 ? "" : "s"}) · elevation mask ${PLAN.elev_mask_deg}° · ISL ${PLAN.isl_gating === "always" ? "scheduled (always on)" : "line of sight ≤ " + PLAN.isl_max_km + " km"}`;
+  renderLegend();
 }
 async function loadTracks() { const t = await api("/api/sim/tracks"); if (t && Object.keys(t).length) TRACKS = t; }
 async function loadRouting() { ROUT = await api("/api/routing"); renderRouting(); }
@@ -295,7 +385,7 @@ function connectWS() {
   ws.onclose = () => { setConn(false); setTimeout(connectWS, 2000); };
   ws.onmessage = m => {
     const e = JSON.parse(m.data);
-    if (e.type === "sim") { onSimState(e.data.state); ROUT = e.data.routing; FLEET = e.data.fleet || FLEET; renderRouting(); renderSats(); }
+    if (e.type === "sim") { onSimState(e.data.state); ROUT = e.data.routing; FLEET = e.data.fleet || FLEET; onTopology(e.data.topology); renderRouting(); renderSats(); renderNodes(); }
     else if (e.type === "packet") onPacket(e.data, e.ts);
     else if (e.type === "event") onEvent(e.data, e.ts);
   };
@@ -376,9 +466,14 @@ function spark(id, pts, color) {
 function renderSats() {
   if (!SIMST) return;
   const col = $("satCol");
+  col.querySelectorAll(".sat[data-sid]").forEach(c => { if (!SAT_IDS.includes(c.dataset.sid)) c.remove(); });
+  const compactAll = SAT_IDS.length > 3;
   for (const sid of SAT_IDS) {
     let el = $("sat-" + sid);
-    if (!el) { el = document.createElement("div"); el.id = "sat-" + sid; el.className = "card sat"; el.style.setProperty("--c", SATC[sid] || "#38bdf8"); col.appendChild(el); }
+    if (!el) { el = document.createElement("div"); el.id = "sat-" + sid; el.dataset.sid = sid; el.className = "card sat";
+      col.insertBefore(el, $("gsCard")); }
+    el.style.setProperty("--c", SC(sid));
+    el.classList.toggle("compact", compactAll && !EXPANDED.has(sid));
     const s = SIMST.sats[sid] || {}, f = FLEET[sid] || {}, tel = f.telemetry || {}, dec = (ROUT && ROUT.decisions || {})[sid];
     const pts = SCORES[sid] || [], last = pts[pts.length - 1] || {};
     const emad = (f.emad || {}).last || {}, route = f.route || {};
@@ -397,8 +492,8 @@ function renderSats() {
     }
     el.classList.toggle("offline", !f.online);
     el.innerHTML = `
-      <div class="top"><div class="badge">${esc(sid)}</div>
-        <div><div class="nm">${esc(s.name || sid)}</div><div class="muted">Raspberry Pi 5 ${f.host ? "@ " + esc(f.host) : "(not connected)"} · Iridium-NEXT orbit</div></div>
+      <div class="top"><div class="badge" onclick="toggleCard('${sid}')" title="expand / collapse">${esc(sid)}</div>
+        <div><div class="nm">${esc(s.name || sid)}</div><div class="muted">${f.virtual ? `💻 virtual satellite · agent on GS :${esc(f.agent_port)}` : `🍓 Raspberry Pi 5 ${f.host ? "@ " + esc(f.host) : "(not connected)"}`} · Iridium-NEXT orbit</div></div>
         <span class="spacer"></span><span class="pill ${f.online ? "on" : ""}"><span class="dot"></span>${f.online ? "ONLINE" : "OFFLINE"}</span></div>
       <div class="grid">
         <div class="kv"><div class="k">Lat / Lon</div><div class="v">${(s.lat ?? 0).toFixed(1)}°, ${(s.lon ?? 0).toFixed(1)}°</div></div>
@@ -411,14 +506,14 @@ function renderSats() {
       <div class="emad">${gauge(last.score, last.label)}
         <div><div style="display:flex;gap:8px;align-items:center"><span class="lbl ${last.label || ""}">${last.label || "–"}</span>
           <span class="muted">EmAD 1D-CNN · ${esc(f.model_version || "–")}</span></div>
-          <div style="margin:3px 0">class <b>${esc(emad.emad_class || "–")}</b> <span class="muted">· ESA truth ${esc(emad.esa_true || "–")} · row ${esc(emad.esa_row ?? "–")}</span></div>
+          <div class="cls" style="margin:3px 0">class <b>${esc(emad.emad_class || "–")}</b> <span class="muted">· ESA truth ${esc(emad.esa_true || "–")} · row ${esc(emad.esa_row ?? "–")}</span></div>
           <canvas class="spark" id="spark-${sid}"></canvas></div></div>
       <div class="foot"><span class="route">${hop}</span>
         <span class="pill" title="bundles in DTN custody on board">📦 ${route.dtn_queue ?? 0}${route.dtn_urgent ? ` · <b style="color:var(--red)">${route.dtn_urgent} alert</b>` : ""}</span>
         <span class="pill" title="Raspberry Pi health">🌡 ${tel.temp != null ? Math.round(30 + tel.temp * 55) + "°C" : "–"} · CPU ${tel.cpu_load != null ? Math.round(tel.cpu_load * 100) + "%" : "–"}</span>
         <span class="spacer"></span>
         <button class="btn warn sm" onclick="inject('${sid}')">⚡ Inject anomaly</button></div>`;
-    spark("spark-" + sid, pts, SATC[sid] || "#38bdf8");
+    if (!el.classList.contains("compact")) spark("spark-" + sid, pts, SC(sid));
   }
   renderGround();
   // next event banner
@@ -433,10 +528,10 @@ function renderSats() {
 let PKT_TOTAL = 0, ALERT_TOTAL = 0;
 function renderGround() {
   let el = $("gsCard");
-  if (!el) { el = document.createElement("div"); el.id = "gsCard"; el.className = "card sat"; el.style.setProperty("--c", "#fbbf24"); $("satCol").appendChild(el); }
+  if (!el) { el = document.createElement("div"); el.id = "gsCard"; el.className = "card sat gs"; el.style.setProperty("--c", "#fbbf24"); $("satCol").appendChild(el); }
   const gs = SIMST.gs, t = simNow();
   const tracking = SAT_IDS.filter(s => (SIMST.sats[s] || {}).gs_contact);
-  const tgt = tracking.length ? tracking.map(s => `<b style="color:${SATC[s]}">${s}</b> el <span class="mono">${SIMST.sats[s].elev_gs}°</span> · <span class="mono">${SIMST.sats[s].range_gs_km} km</span>`).join("<br>")
+  const tgt = tracking.length ? tracking.map(s => `<b style="color:${SC(s)}">${s}</b> el <span class="mono">${SIMST.sats[s].elev_gs}°</span> · <span class="mono">${SIMST.sats[s].range_gs_km} km</span>`).join("<br>")
     : '<span class="muted">antenna parked · waiting for AOS</span>';
   const dec = ROUT ? ROUT.model : "–", mv = Object.values(FLEET).map(f => f.model_version).find(Boolean) || "–";
   el.innerHTML = `
@@ -464,7 +559,7 @@ function renderRouting() {
     <div class="kv"><div class="k">Via cross-link</div><div class="v" style="color:var(--violet)">${r}</div></div>
     <div class="kv"><div class="k">Lost</div><div class="v" style="color:${l ? "var(--red)" : "var(--ink)"}">${l}</div></div>
     <div class="kv"><div class="k">Policy</div><div class="v">${ROUT.policy === "emrl" ? "EmRL" : "Direct"}</div></div>`;
-  const pairs = [["GS", "S1"], ["GS", "S2"], ["S1", "S2"]].filter(([a, b]) => [a, b].every(x => x === "GS" || SAT_IDS.includes(x)));
+  const pairs = [...SAT_IDS.map(s => ["GS", s]), ...((TOPO && TOPO.edges) || [])];
   $("jamBtns").innerHTML = pairs.map(([a, b]) => { const k = [a, b].sort().join("|"), j = (ROUT.links[k] || {}).jammed;
     return `<button class="btn sm ${j ? "danger" : ""}" onclick="jam('${a}','${b}',${!j})">${j ? "⛔ " + a + "↔" + b + " JAMMED" : "📶 jam " + a + "↔" + b}</button>`; }).join("")
     + `<button class="btn sm" onclick="api('/api/routing/reset_stats',{}).then(r=>{ROUT=r;renderRouting()})">↺ reset counters</button>`;
@@ -474,9 +569,9 @@ function renderRouting() {
       <div class="bar"><span style="width:${(o.p * 100).toFixed(0)}%;background:${o.id === "GS" ? "var(--green)" : "var(--violet)"}"></span></div><span>${(o.p * 100).toFixed(0)}%</span></div>`).join("")
       + (dec.p_hold != null ? `<div class="pbar"><span style="width:84px">⏸ hold</span><div class="bar"><span style="width:${(dec.p_hold * 100).toFixed(0)}%;background:var(--amber)"></span></div><span>${(dec.p_hold * 100).toFixed(0)}%</span></div>` : "");
     const tag = dec.next_hop === "HOLD" ? '<span class="tag amber">HOLD</span>' : dec.next_hop === "GS" ? '<span class="tag green">→ GS</span>' : `<span class="tag violet">→ ${esc(dec.next_hop)}</span>`;
-    return `<tr><td><b style="color:${SATC[sid] || "#fff"}">${esc(sid)}</b></td><td>${tag}<div class="mono muted" style="margin-top:4px">${esc(dec.path.join(" → "))}</div>
+    return `<tr><td><b style="color:${SC(sid)}">${esc(sid)}</b></td><td>${tag}<div class="mono muted" style="margin-top:4px">${esc(dec.path.join(" → "))}</div>
       ${dec.shield_overrode ? `<div class="muted">🛡 PPO wanted ${esc(dec.policy_choice)}</div>` : ""}</td><td style="min-width:190px">${opts || '<span class="muted">no contacts in the next 2 h</span>'}</td></tr>`;
-  }).join("") || '<tr><td colspan="3" class="muted">waiting for S1 / S2 to come online…</td></tr>';
+  }).join("") || '<tr><td colspan="3" class="muted">waiting for the satellites to come online…</td></tr>';
 }
 /* ---------------- demo script ---------------- */
 const HINTS = {
@@ -493,7 +588,7 @@ async function demo(step, btn) {
   if (step === 3) { await setPolicy("emrl"); await jam("GS", "S2", true); }
   if (step === 4) { await setPolicy("direct"); await jam("GS", "S2", true); await inject("S2"); }
   if (step === 5) { await setPolicy("emrl"); await inject("S1"); }
-  if (step === 6) { for (const [a, b] of [["GS", "S1"], ["GS", "S2"], ["S1", "S2"]]) await api("/api/routing/link", {a, b, jammed: false});
+  if (step === 6) { for (const k of Object.keys((ROUT && ROUT.links) || {})) { const [a, b] = k.split("|"); await api("/api/routing/link", {a, b, jammed: false}); }
     await setPolicy("emrl"); ROUT = await api("/api/routing/reset_stats", {}); renderRouting();
     document.querySelectorAll(".demo button").forEach(b => b.classList.remove("done")); }
   if (step !== 6) btn.classList.add("done");
@@ -564,13 +659,13 @@ function drawMap() {
   // tracks + footprints
   const pos = {};
   for (const sid of SAT_IDS) {
-    const c = SATC[sid] || "#38bdf8", tr = TRACKS && TRACKS[sid], p = trackPos(sid, t); if (!p) continue; pos[sid] = p;
+    const c = SC(sid), tr = TRACKS && TRACKS[sid], p = trackPos(sid, t); if (!p) continue; pos[sid] = p;
     if (tr) { const past = [], fut = [];
       tr.lat.forEach((la, i) => { const ti = tr.t0 + i * tr.step; (ti <= t ? past : fut).push({lat: la, lon: tr.lon[i]}); });
       past.push(p); fut.unshift(p);
       ctx.strokeStyle = c + "aa"; ctx.lineWidth = 2; polyline(ctx, past);
       ctx.setLineDash([6, 6]); ctx.strokeStyle = c + "55"; ctx.lineWidth = 1.5; polyline(ctx, fut); ctx.setLineDash([]); }
-    const s = SIMST.sats[sid];
+    const s = SIMST.sats[sid]; if (!s) continue;
     ctx.strokeStyle = c + "66"; ctx.fillStyle = c + "14"; ctx.lineWidth = 1;
     const cp = circlePts(p.lat, p.lon, s.footprint_deg); polyline(ctx, cp);
   }
@@ -607,13 +702,13 @@ function drawMap() {
   }
   // satellites
   for (const sid of SAT_IDS) {
-    const p = pos[sid]; if (!p) continue; const c = SATC[sid] || "#38bdf8", x = X(p.lon), y = Y(p.lat);
+    const p = pos[sid]; if (!p || !SIMST.sats[sid]) continue; const c = SC(sid), x = X(p.lon), y = Y(p.lat);
     const s = SIMST.sats[sid], f = FLEET[sid] || {}, alert = (SCORES[sid] || []).slice(-1)[0];
     if (alert && alert.label === "CRITICAL") { ctx.strokeStyle = `rgba(248,113,113,${1 - pulse / 2})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 10 + pulse * 12, 0, Math.PI * 2); ctx.stroke(); }
     ctx.save(); ctx.translate(x, y); ctx.shadowColor = c; ctx.shadowBlur = 16;
     ctx.fillStyle = c; ctx.fillRect(-14, -3, 9, 6); ctx.fillRect(5, -3, 9, 6);      // solar panels
     ctx.fillStyle = "#e2e8f0"; ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill(); ctx.restore();
-    label(ctx, `${sid} · ${s.name.replace("IRIDIUM", "IRD")}${f.online ? "" : " (offline)"}`, x + 16, y - 8, c);
+    label(ctx, `${sid} · ${s.name.replace("IRIDIUM", "IRD")}${f.virtual ? " ·v" : ""}${f.online ? "" : " (offline)"}`, x + 16, y - 8, c);
   }
   requestAnimationFrame(drawMap);
 }
@@ -625,13 +720,15 @@ function label(ctx, text, x, y, color) {
 /* ---------------- contact-plan timeline ---------------- */
 function drawTimeline() {
   const cv = $("timeline"), ctx = cv.getContext("2d"), dpr = devicePixelRatio;
-  const w = cv.clientWidth, h = 132;
-  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = h * dpr; }
+  const isl = ((TOPO && TOPO.edges) || []).map(([a, b]) => [[a, b].sort().join("|"), `${a} ↔ ${b}`]);
+  const rows = [...SAT_IDS.map(s => ["GS|" + s, `${s} ↔ GS`]), ...isl];
+  const RH = rows.length > 6 ? 24 : 34, w = cv.clientWidth, h = Math.max(70, rows.length * RH + 26);
+  if (cv.style.height !== h + "px") cv.style.height = h + "px";
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
   if (!PLAN || !SIMST) { setTimeout(drawTimeline, 250); return; }
   const t = simNow(), t0 = t - 1200, t1 = t + 4 * 3600, L = 92, R = w - 8;
   const xs = tt => L + (tt - t0) / (t1 - t0) * (R - L);
-  const rows = [...SAT_IDS.map(s => ["GS|" + s, `${s} ↔ GS`]), ...(SAT_IDS.length > 1 ? [[[...SAT_IDS].slice(0, 2).sort().join("|"), `${SAT_IDS[0]} ↔ ${SAT_IDS[1]}`]] : [])];
   ctx.font = "11px Segoe UI, system-ui";
   for (let hh = Math.ceil(t0 / 1800) * 1800; hh < t1; hh += 1800) {
     ctx.strokeStyle = "#ffffff10"; ctx.beginPath(); ctx.moveTo(xs(hh), 0); ctx.lineTo(xs(hh), h - 16); ctx.stroke();
@@ -639,29 +736,214 @@ function drawTimeline() {
   }
   const jams = ROUT ? ROUT.links : {};
   rows.forEach(([key, name], i) => {
-    const y = 8 + i * 36;
-    ctx.fillStyle = "#9fb3c8"; ctx.fillText(name, 4, y + 15);
-    ctx.fillStyle = "#ffffff08"; ctx.fillRect(L, y + 2, R - L, 20);
-    const [a, b] = key.split("|"); const color = a === "GS" ? (SATC[b] || "#34d399") : "#a78bfa";
+    const y = 8 + i * RH, bh = RH > 30 ? 20 : 16;
+    ctx.fillStyle = "#9fb3c8"; ctx.fillText(name, 4, y + 13);
+    ctx.fillStyle = "#ffffff08"; ctx.fillRect(L, y + 2, R - L, bh);
+    const [a, b] = key.split("|"); const color = a === "GS" ? SC(b) : "#a78bfa";
     for (const wdw of (PLAN.windows[key] || [])) {
       if (wdw.end < t0 || wdw.start > t1) continue;
       const x0 = Math.max(L, xs(wdw.start)), x1 = Math.min(R, xs(wdw.end)); const active = t >= wdw.start && t <= wdw.end;
       ctx.fillStyle = color + (active ? "ee" : "88"); ctx.shadowColor = color; ctx.shadowBlur = active ? 12 : 0;
-      ctx.beginPath(); ctx.roundRect(x0, y + 3, Math.max(3, x1 - x0), 18, 5); ctx.fill(); ctx.shadowBlur = 0;
-      if (wdw.peak != null && x1 - x0 > 40) { ctx.fillStyle = "#04111f"; ctx.font = "bold 10.5px Segoe UI"; ctx.fillText(`${hm(wdw.start)} · ${wdw.peak}°`, x0 + 5, y + 16); ctx.font = "11px Segoe UI"; }
-      else if (wdw.peak != null) { ctx.fillStyle = "#cbd5e1"; ctx.fillText(`${hm(wdw.start)} ${wdw.peak}°`, x1 + 4, y + 16); }
+      ctx.beginPath(); ctx.roundRect(x0, y + 3, Math.max(3, x1 - x0), bh - 2, 5); ctx.fill(); ctx.shadowBlur = 0;
+      if (wdw.peak != null && x1 - x0 > 40) { ctx.fillStyle = "#04111f"; ctx.font = "bold 10.5px Segoe UI"; ctx.fillText(`${hm(wdw.start)} · ${wdw.peak}°`, x0 + 5, y + bh - 4); ctx.font = "11px Segoe UI"; }
+      else if (wdw.peak != null) { ctx.fillStyle = "#cbd5e1"; ctx.fillText(`${hm(wdw.start)} ${wdw.peak}°`, x1 + 4, y + bh - 4); }
     }
-    if ((jams[key] || {}).jammed) { ctx.fillStyle = "#f8717133"; ctx.fillRect(L, y + 2, R - L, 20); ctx.fillStyle = "#f87171"; ctx.fillText("JAMMED", R - 52, y + 16); }
+    if (a !== "GS" && !(PLAN.windows[key] || []).length) { ctx.fillStyle = "#6b8199"; ctx.fillText("no line of sight in the next 24 h", L + 8, y + bh - 4); }
+    if ((jams[key] || {}).jammed) { ctx.fillStyle = "#f8717133"; ctx.fillRect(L, y + 2, R - L, bh); ctx.fillStyle = "#f87171"; ctx.fillText("JAMMED", R - 52, y + bh - 4); }
   });
   ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(xs(t), 0); ctx.lineTo(xs(t), h - 16); ctx.stroke(); ctx.lineWidth = 1;
   ctx.fillStyle = "#fbbf24"; ctx.fillText("NOW", xs(t) + 4, 10);
   requestAnimationFrame(drawTimeline);
 }
 
+/* ---------------- constellation builder ---------------- */
+function renderLegend() {
+  $("legend").innerHTML = SAT_IDS.map(s => `<span><i style="background:${SC(s)}"></i>${esc(s)}${(FLEET[s] || {}).virtual ? " (virtual)" : ""}</span>`).join("")
+    + `<span><i style="background:var(--green)"></i>GS downlink (in pass)</span><span><i style="background:var(--violet)"></i>ISL cross-link</span>`
+    + `<span><i style="background:var(--red)"></i>jammed</span><span>◐ night side · ☀ subsolar point</span>`;
+}
+function onTopology(tp) {
+  if (!tp) return;
+  const changed = CONS_REV !== null && tp.rev !== CONS_REV;
+  TOPO = tp; SAT_IDS = tp.sat_ids; CONS_REV = tp.rev;
+  if (changed) { loadSim(); loadTracks(); loadRouting(); api("/api/constellation").then(r => { $("aId").placeholder = r.next_id; }); }
+  renderTopoHeader();
+}
+function renderTopoHeader() {
+  if (!TOPO) return;
+  document.querySelectorAll("#presetChips .chip").forEach(c => c.classList.toggle("on", c.dataset.p === TOPO.mode));
+  document.querySelectorAll("#gateChips .chip").forEach(c => c.classList.toggle("on", c.dataset.g === TOPO.isl_gating));
+  $("topoSrc").textContent = "· " + TOPO.source;
+  const L = (SIMST && SIMST.links) || {};
+  const up = TOPO.edges.filter(([a, b]) => (L[[a, b].sort().join("|")] || {}).up).length;
+  $("topoInfo").innerHTML = `<b>${SAT_IDS.length}</b> satellites · <b>${TOPO.edges.length}</b> designed ISLs · <b style="color:var(--violet)">${up}</b> in contact now`
+    + ` · ${SEL ? `<b style="color:var(--amber)">select another satellite to link with ${esc(SEL)} (Esc cancels)</b>` : "click two satellites to add / remove an ISL"}`;
+}
+async function loadConstellation() {
+  const r = await api("/api/constellation");
+  FLEET = r.fleet || FLEET; onTopology(r.topology);
+  if (!$("exSel").options.length) $("exSel").innerHTML = (r.examples || []).map(e =>
+    `<option value="${esc(e)}">EmION · ${esc(e.replace(/^emion_/, "").replace(/\.xml$/, "").replace(/_/g, " "))}</option>`).join("");
+  $("aId").placeholder = r.next_id; renderNodes(); renderLegend();
+}
+function renderNodes() {
+  const ids = Object.keys(FLEET).sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+  const st = (SIMST && SIMST.sats) || {};
+  const html = ids.map(id => {
+    const f = FLEET[id], act = f.active !== false, s = st[id], e = esc(id);
+    const kind = f.virtual ? `💻 virtual · GS :${esc(f.agent_port)}` : `🍓 Raspberry Pi · ${esc(f.host)}`;
+    const deploy = !f.virtual && !f.online ? `<button class="btn sm" data-act="deploy" data-id="${e}" title="deploy / restart the agent over SSH">⤓ deploy</button>` : "<span></span>";
+    return `<div class="nrow ${act ? "" : "parked"}"><div class="nb" style="background:${act ? SC(id) : "#475569"}">${e}</div>
+      <div style="min-width:0"><div class="nm2">${e} <span class="pill ${f.online ? "on" : ""}" style="padding:1px 7px;font-size:10.5px"><span class="dot"></span>${f.online ? "online" : "offline"}</span>${act ? "" : ' <span class="tag gray">parked</span>'}</div>
+        <div class="sub">${kind}${s ? " · " + esc(s.name) : ""}</div></div>
+      ${deploy}<button class="sw ${act ? "on" : ""}" data-act="active" data-id="${e}" title="${act ? "in the constellation · click to park" : "parked · click to add to the constellation"}"></button>
+      <button class="x" data-act="remove" data-id="${e}" title="remove from the fleet">✕</button></div>`;
+  }).join("") || '<div class="muted">No nodes yet. Add a Raspberry Pi or a virtual satellite below.</div>';
+  if (html !== NODES_HTML) { $("nodeList").innerHTML = html; NODES_HTML = html; }
+}
+$("nodeList").addEventListener("click", async ev => {
+  const b = ev.target.closest("[data-act]"); if (!b) return;
+  const id = b.dataset.id, f = FLEET[id] || {};
+  if (b.dataset.act === "active") {
+    const r = await api(`/api/constellation/${encodeURIComponent(id)}/active`, {active: f.active === false});
+    toast(r.error || `${id} ${f.active === false ? "joined the constellation" : "parked"}`); loadConstellation();
+  } else if (b.dataset.act === "remove") {
+    if (!confirm(`Remove ${id} from the fleet?` + (f.virtual ? " Its virtual agent is stopped." : ""))) return;
+    await fetch(`/api/constellation/${encodeURIComponent(id)}`, {method: "DELETE"}); toast(`${id} removed`); loadConstellation();
+  } else if (b.dataset.act === "deploy") {
+    setKind("pi"); $("aId").value = id; $("aHost").value = f.host || ""; $("aUser").value = f.ssh_user && f.ssh_user !== "-" ? f.ssh_user : "moss";
+    $("aDeploy").checked = true; $("aPw").focus(); $("addMsg").textContent = `Enter the SSH password of ${id} (${f.host}) and press Add: the agent is (re)deployed.`;
+  }
+});
+function setKind(k) {
+  ADDKIND = k; document.querySelectorAll("#kindChips .chip").forEach(c => c.classList.toggle("on", c.dataset.k === k));
+  document.querySelectorAll(".addbox .pi").forEach(el => el.classList.toggle("hidden", k !== "pi"));
+}
+document.querySelectorAll("#kindChips .chip").forEach(c => c.onclick = () => setKind(c.dataset.k));
+async function addNode() {
+  const body = {kind: ADDKIND, node_id: $("aId").value.trim() || $("aId").placeholder};
+  if (ADDKIND === "pi") {
+    Object.assign(body, {host: $("aHost").value.trim(), ssh_user: $("aUser").value.trim() || "moss", password: $("aPw").value, deploy: $("aDeploy").checked});
+    if (!body.host) { $("addMsg").textContent = "Enter the Pi's IP address (Windows Settings → Mobile hotspot → connected devices)."; return; }
+  }
+  $("aBtn").disabled = true;
+  $("addMsg").textContent = ADDKIND === "virtual" ? "Starting a virtual satellite on the GS…" :
+    body.deploy ? "Deploying over SSH… the first deploy installs onnxruntime on the Pi (can take a few minutes)." : "Registering…";
+  try {
+    const j = await api("/api/constellation/add", body);
+    $("addMsg").textContent = j.error ? "✕ " + j.error : (j.ok ? "✔ " : "⚠ ") + (j.detail || "added");
+    if (!j.error) { $("aId").value = ""; toast(`${body.node_id} added to the constellation`); }
+  } catch (e) { $("addMsg").textContent = "✕ " + e; }
+  finally { $("aPw").value = ""; $("aBtn").disabled = false; loadConstellation(); }
+}
+document.querySelectorAll("#presetChips .chip").forEach(c => c.onclick = async () => {
+  if (c.dataset.p === "custom") return;
+  const r = await api("/api/topology/preset", {mode: c.dataset.p}); onTopology(r); toast(`Topology: ${c.textContent} (${r.edges.length} ISLs)`);
+});
+document.querySelectorAll("#gateChips .chip").forEach(c => c.onclick = async () => {
+  const r = await api("/api/topology/gating", {gating: c.dataset.g}); onTopology(r);
+  toast(c.dataset.g === "always" ? "ISLs are scheduled contacts (always on)" : "ISLs follow SGP4 line of sight (≤ 5000 km)");
+});
+function importDone(r) {
+  if (r.error) { toast(r.error); return; }
+  onTopology(r); const im = r.imported;
+  toast(`${im.scenario}: ${im.edges.length} ISL(s) mapped` + (im.unmapped.length ? ` · add ${im.unmapped.length} more satellite(s) for the rest` : ""));
+}
+async function loadExample() { importDone(await api("/api/topology/import", {example: $("exSel").value})); }
+$("xmlFile").addEventListener("change", async ev => {
+  const f = ev.target.files[0]; if (!f) return;
+  importDone(await api("/api/topology/import", {xml: await f.text(), filename: f.name})); ev.target.value = "";
+});
+function toggleCard(sid) { EXPANDED.has(sid) ? EXPANDED.delete(sid) : EXPANDED.add(sid); renderSats(); }
+
+/* topology graph: GS in the middle, satellites on the ring, designed ISLs, live contacts, EmRL next hops */
+const TP = {};
+function seg(ctx, a, b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+function drawTopo() {
+  const cv = $("topo"), ctx = cv.getContext("2d"), dpr = devicePixelRatio, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const n = SAT_IDS.length, cx = W / 2, cy = H / 2, R = Math.max(40, Math.min(W, H) / 2 - 44), now = performance.now();
+  ctx.strokeStyle = "#ffffff14"; ctx.setLineDash([2, 7]); ctx.beginPath(); ctx.arc(cx, cy, R, 0, 2 * Math.PI); ctx.stroke(); ctx.setLineDash([]);
+  for (const k of Object.keys(TP)) delete TP[k];
+  SAT_IDS.forEach((sid, i) => { const a = -Math.PI / 2 + 2 * Math.PI * i / Math.max(1, n); TP[sid] = {x: cx + R * Math.cos(a), y: cy + R * Math.sin(a), a}; });
+  TP.GS = {x: cx, y: cy};
+  const L = (SIMST && SIMST.links) || {}, J = (ROUT && ROUT.links) || {}, dec = (ROUT && ROUT.decisions) || {};
+  const flow = (now / 45) % 16, edges = (TOPO && TOPO.edges) || [];
+  for (const sid of SAT_IDS) {             // ground links
+    const k = "GS|" + sid, ln = L[k] || {}, jam = (J[k] || {}).jammed;
+    if (!ln.up) continue;
+    ctx.save(); ctx.strokeStyle = jam ? "#f87171" : "#34d399"; ctx.lineWidth = 2; ctx.setLineDash([6, 6]); ctx.lineDashOffset = -flow;
+    ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 10; seg(ctx, TP[sid], TP.GS); ctx.restore();
+  }
+  ctx.font = "10.5px Segoe UI, system-ui"; ctx.textAlign = "center";
+  for (const [a, b] of edges) {          // designed ISLs
+    const k = [a, b].sort().join("|"), ln = L[k] || {}, jam = (J[k] || {}).jammed, pa = TP[a], pb = TP[b]; if (!pa || !pb) continue;
+    ctx.save();
+    if (jam) { ctx.strokeStyle = "#f87171"; ctx.setLineDash([5, 5]); ctx.lineWidth = 2.5; }
+    else if (ln.up) { ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 3; ctx.shadowColor = "#a78bfa"; ctx.shadowBlur = 12; }
+    else { ctx.strokeStyle = "#64748b"; ctx.setLineDash([3, 6]); ctx.lineWidth = 1.5; }
+    seg(ctx, pa, pb); ctx.restore();
+    if (edges.length <= 8 && ln.range_km != null) {
+      let mx = (pa.x + pb.x) / 2, my = (pa.y + pb.y) / 2;
+      if (Math.hypot(mx - cx, my - cy) < 34) { mx = pa.x + (pb.x - pa.x) * 0.28; my = pa.y + (pb.y - pa.y) * 0.28; }
+      ctx.fillStyle = "#050b14cc"; ctx.fillRect(mx - 30, my - 9, 60, 15);
+      ctx.fillStyle = jam ? "#fca5a5" : ln.up ? "#ddd6fe" : "#6b8199"; ctx.fillText(jam ? "jammed" : ln.up ? `${Math.round(ln.range_km)} km` : "no LOS", mx, my + 3);
+    }
+  }
+  for (const [sid, d] of Object.entries(dec)) {   // EmRL next hops: bundle dots + arrowheads
+    const p = TP[sid], q = TP[d.next_hop]; if (!p || !q) continue;
+    const dx = q.x - p.x, dy = q.y - p.y, Ld = Math.hypot(dx, dy); if (Ld < 1) continue;
+    const ux = dx / Ld, uy = dy / Ld, endR = d.next_hop === "GS" ? 17 : 24, f = (now / 1300 + SAT_IDS.indexOf(sid) * 0.27) % 1;
+    const x = p.x + ux * (22 + (Ld - 22 - endR) * f), y = p.y + uy * (22 + (Ld - 22 - endR) * f);
+    ctx.save(); ctx.fillStyle = SC(sid); ctx.shadowColor = SC(sid); ctx.shadowBlur = 10; ctx.beginPath(); ctx.arc(x, y, 3.6, 0, 2 * Math.PI); ctx.fill();
+    const ax = q.x - ux * endR, ay = q.y - uy * endR; ctx.fillStyle = "#fbbf24"; ctx.shadowColor = "#fbbf24";
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ax - ux * 10 - uy * 5, ay - uy * 10 + ux * 5); ctx.lineTo(ax - ux * 10 + uy * 5, ay - uy * 10 - ux * 5); ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  const pulse = (now / 1000) % 2;          // GS
+  ctx.save(); ctx.strokeStyle = `rgba(251,191,36,${1 - pulse / 2})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, 12 + pulse * 9, 0, 2 * Math.PI); ctx.stroke();
+  ctx.fillStyle = "#fbbf24"; ctx.shadowColor = "#fbbf24"; ctx.shadowBlur = 16; ctx.beginPath(); ctx.moveTo(cx, cy - 13); ctx.lineTo(cx + 11, cy); ctx.lineTo(cx, cy + 13); ctx.lineTo(cx - 11, cy); ctx.closePath(); ctx.fill(); ctx.restore();
+  ctx.fillStyle = "#fde68a"; ctx.font = "700 11px Segoe UI, system-ui"; ctx.fillText("GS", cx, cy + 28);
+  for (const sid of SAT_IDS) {             // satellites
+    const p = TP[sid], f = FLEET[sid] || {}, s = (SIMST && SIMST.sats[sid]) || {}, c = SC(sid);
+    const last = (SCORES[sid] || []).slice(-1)[0];
+    if (s.gs_contact) { ctx.strokeStyle = `rgba(52,211,153,${1 - pulse / 2})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(p.x, p.y, 22 + pulse * 7, 0, 2 * Math.PI); ctx.stroke(); }
+    if (last && last.label === "CRITICAL") { ctx.strokeStyle = `rgba(248,113,113,${1 - pulse / 2})`; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(p.x, p.y, 24 + pulse * 10, 0, 2 * Math.PI); ctx.stroke(); }
+    ctx.save(); ctx.shadowColor = c; ctx.shadowBlur = SEL === sid ? 28 : 14; ctx.fillStyle = f.online ? c : "#334155";
+    ctx.beginPath(); ctx.arc(p.x, p.y, 19, 0, 2 * Math.PI); ctx.fill(); ctx.restore();
+    if (!f.online) { ctx.strokeStyle = c; ctx.setLineDash([3, 3]); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(p.x, p.y, 19, 0, 2 * Math.PI); ctx.stroke(); ctx.setLineDash([]); }
+    if (SEL === sid || HOVER === sid) { ctx.strokeStyle = SEL === sid ? "#fbbf24" : "#e6f0fb"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(p.x, p.y, 24, 0, 2 * Math.PI); ctx.stroke(); }
+    ctx.fillStyle = f.online ? "#04111f" : "#e6f0fb"; ctx.font = "800 12px Segoe UI, system-ui"; ctx.fillText(sid, p.x, p.y + 4);
+    const ox = Math.cos(p.a), oy = Math.sin(p.a), lx = p.x + ox * 40, ly = p.y + oy * 34 + 4;
+    ctx.font = "10.5px Segoe UI, system-ui"; ctx.fillStyle = "#9fb3c8";
+    ctx.fillText(`${f.virtual ? "💻 virtual" : "🍓 Pi"}${f.online ? "" : " · offline"}`, lx, ly);
+  }
+  if (!n) { ctx.fillStyle = "#6b8199"; ctx.font = "12.5px Segoe UI, system-ui"; ctx.fillText("No satellites yet: add a Raspberry Pi or a virtual satellite", cx, cy + 52); }
+  ctx.textAlign = "left";
+  requestAnimationFrame(drawTopo);
+}
+function topoHit(ev) {
+  const r = $("topo").getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  return SAT_IDS.find(s => TP[s] && Math.hypot(TP[s].x - x, TP[s].y - y) < 24) || null;
+}
+$("topo").addEventListener("mousemove", ev => { HOVER = topoHit(ev); $("topo").style.cursor = HOVER ? "pointer" : "default"; });
+$("topo").addEventListener("click", async ev => {
+  const hit = topoHit(ev);
+  if (!hit || SEL === hit) { SEL = null; renderTopoHeader(); return; }
+  if (!SEL) { SEL = hit; renderTopoHeader(); return; }
+  const a = SEL; SEL = null;
+  const r = await api("/api/topology/edge", {a, b: hit});
+  if (r.error) { toast(r.error); return; }
+  onTopology(r); const on = r.edges.some(([x, y]) => (x === a && y === hit) || (x === hit && y === a));
+  toast(`ISL ${a} ↔ ${hit} ${on ? "added" : "removed"} · topology is now custom`);
+});
+document.addEventListener("keydown", ev => { if (ev.key === "Escape" && SEL) { SEL = null; renderTopoHeader(); } });
+
 /* ---------------- boot ---------------- */
-loadAll().then(() => { renderSats(); renderRouting(); });
+setKind("pi");
+loadAll().then(() => { renderSats(); renderRouting(); renderNodes(); });
 connectWS();
-requestAnimationFrame(drawMap); requestAnimationFrame(drawTimeline);
+requestAnimationFrame(drawMap); requestAnimationFrame(drawTimeline); requestAnimationFrame(drawTopo);
 setInterval(loadTracks, 8000);
 setInterval(() => loadHistory().then(renderSats), 4000);
 setInterval(renderSats, 1000);

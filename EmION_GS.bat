@@ -59,17 +59,17 @@ pause
 exit /b 1
 
 :firewall
-echo [3/4] Windows Firewall rule for port 8000 ...
-netsh advfirewall firewall show rule name=EmION_GS_8000 >nul 2>&1
+echo [3/4] Windows Firewall rule for ports 8000 + 8801-8830 (virtual satellites) ...
+netsh advfirewall firewall show rule name=EmION_GS_8000_8830 >nul 2>&1
 if not errorlevel 1 goto start
 echo        a Windows admin prompt appears once - click Yes so S1 and S2 can reach the GS
-powershell -NoProfile -Command "Start-Process netsh -Verb RunAs -Wait -ArgumentList 'advfirewall firewall add rule name=EmION_GS_8000 dir=in action=allow protocol=TCP localport=8000 profile=any'"
+powershell -NoProfile -Command "Start-Process netsh -Verb RunAs -Wait -ArgumentList 'advfirewall firewall add rule name=EmION_GS_8000_8830 dir=in action=allow protocol=TCP localport=8000,8801-8830 profile=any'"
 
 :start
 echo [4/4] Starting the Ground Station ...
 echo.
 echo     Mission Control opens in your browser:  http://127.0.0.1:8000/
-echo     S1 and S2 report to http://%EMION_GS_HOST%:8000  - keep the Mobile Hotspot ON
+echo     Satellites report to http://%EMION_GS_HOST%:8000  - keep the Mobile Hotspot ON
 echo     The GUI opens on this laptop only. Close this window to stop the GS.
 echo.
 "%PY%" -m control_center --advertise-host %EMION_GS_HOST%

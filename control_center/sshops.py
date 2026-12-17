@@ -126,6 +126,17 @@ def deploy_agent(host: str, user: str, port: int, config: dict,
         if REPLAY_SRC.exists():
             sftp.put(str(REPLAY_SRC), f"{remote_dir}/emad_replay.npz")
             replay = "ESA replay uploaded"
+        try:  # the active EmAD model, so a new satellite starts with real inference
+            from . import models_registry
+            active = models_registry.list_models().get("active")
+            src = models_registry.file_path(active) if active else None
+            if src and src.exists():
+                sftp.put(str(src), f"{remote_dir}/models/active.onnx")
+                sftp.putfo(io.BytesIO(json.dumps({"version": active}).encode()),
+                           f"{remote_dir}/models/active_meta.json")
+                replay += f" · model {active}"
+        except Exception:  # noqa: BLE001
+            pass
         sftp.close()
 
         venv_cmd = (

@@ -41,6 +41,8 @@ class Node:
     notes: str = ""
     route: dict = field(default_factory=dict)   # EmRL next hop + stats (heartbeat)
     emad: dict = field(default_factory=dict)    # EmAD model / ESA replay status
+    active: bool = True      # part of the simulated constellation (else parked)
+    virtual: bool = False    # agent runs on the GS (virtual satellite)
 
     @property
     def online(self) -> bool:
@@ -100,6 +102,14 @@ class Fleet:
             self.save()
             return ok
 
+    def set_active(self, node_id: str, active: bool) -> Node | None:
+        with self._lock:
+            n = self.nodes.get(node_id)
+            if n:
+                n.active = bool(active)
+                self.save()
+            return n
+
     def get(self, node_id: str) -> Node | None:
         return self.nodes.get(node_id)
 
@@ -133,9 +143,10 @@ class Fleet:
         with self._lock:
             n = self.nodes.get(node_id)
             if not n:
-                # auto-register nodes that announce themselves (sim mode / DHCP)
+                # auto-register nodes that announce themselves (sim mode / DHCP);
+                # they show up as *available* and join the constellation from the GUI
                 host = telemetry.get("host", "unknown")
-                n = Node(node_id=node_id, host=host)
+                n = Node(node_id=node_id, host=host, active=False)
                 self.nodes[node_id] = n
             n.last_seen = time.time()
             n.telemetry = telemetry

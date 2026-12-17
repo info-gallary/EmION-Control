@@ -1,6 +1,6 @@
-"""Near-real orbit simulation for the GS / S1 / S2 demo.
+"""Near-real orbit simulation for the RPi satellite-constellation testbed.
 
-S1 and S2 fly two *adjacent in-plane Iridium-NEXT satellites* propagated with
+S1, S2, ... SN fly consecutive *Iridium-NEXT satellites* (an in-plane train) propagated with
 SGP4 from real NORAD TLEs (CelesTrak; cached copy shipped in sim_data/), the
 constellation EmRL was fine-tuned on. The Ground Station sits at a real ground
 station site (default ISRO ISTRAC Bengaluru; override with EMION_GS_LAT /
@@ -184,9 +184,23 @@ def load_tles(refresh: bool = True) -> tuple[list[tuple[str, str, str]], str]:
 # ---------------------------------------------------------------------------
 
 class OrbitSim:
-    def __init__(self, sat_ids=("S1", "S2"), gs: dict | None = None, refresh_tle=True):
+    """N satellites (one per testbed node) flown on real Iridium-NEXT orbits.
+
+    Nodes are assigned as a *train*: S1 leads, every next node is the next
+    satellite behind it in the same orbital plane (in-plane ISL neighbours,
+    about 4,000 km apart). When a plane is full the train continues in the
+    adjacent plane (cross-plane ISL). Adding or removing a node keeps the
+    orbits of the others, so the constellation can grow during the demo.
+
+    `topology` (control_center.topology.Topology) decides which satellite
+    pairs may form an ISL and whether an ISL is gated by SGP4 geometry or is
+    a scheduled always-on contact.
+    """
+
+    def __init__(self, sat_ids=("S1", "S2"), gs: dict | None = None, refresh_tle=True,
+                 topology=None):
         self.lock = threading.RLock()
-        self.sat_ids = list(sat_ids)
+        self.topology = topology
         self.gs = dict(gs or GS_DEFAULT)
         self.gs_ecef = geodetic_to_ecef(self.gs["lat"], self.gs["lon"], self.gs["alt_km"])
         la, lo = math.radians(self.gs["lat"]), math.radians(self.gs["lon"])
@@ -197,14 +211,150 @@ class OrbitSim:
         self.speed = AUTO_IDLE_SPEED
         self.base_real = time.time()
         self.base_sim = time.time()
-        self.pair = self._select_pair()
-        self.sats = {sid: Satrec.twoline2rv(t[1], t[2]) for sid, t in zip(self.sat_ids, self.pair)}
-        self.names = {sid: t[0] for sid, t in zip(self.sat_ids, self.pair)}
-        self.battery = {sid: 85.0 + 7 * i for i, sid in enumerate(self.sat_ids)}
+        self._build_planes()
+        self.sat_ids: list[str] = []
+        self.assign: dict[str, tuple] = {}      # sid -> (name, l1, l2)
+        self.sats: dict[str, Satrec] = {}
+        self.names: dict[str, str] = {}
+        self.battery: dict[str, float] = {}
         self.plan = {}
         self.plan_t0 = None
         self._last_tick = None
+        train = self._select_train(len(sat_ids))
+        for sid, tle in zip(sat_ids, train):
+            self._assign(sid, tle)
+        self.sat_ids = list(sat_ids)
         self.recompute_plan()
+
+    # -- constellation -------------------------------------------------------
+    def _build_planes(self):
+        recs = [(t, Satrec.twoline2rv(t[1], t[2])) for t in self.tles]
+        mm = np.median([s.no_kozai for _, s in recs])
+        self.ops = [(t, s) for t, s in recs if abs(s.no_kozai - mm) / mm < 0.002]
+        planes = {}
+        for t, s in self.ops:
+            key = round(math.degrees(s.nodeo) / 30.0) % 12  # 6 planes ~30 deg apart
+            planes.setdefault(key, []).append((t, s))
+        # within a plane: leader first. Order by the argument of latitude at one
+        # common instant (TLE epochs differ, so argpo + mo is not comparable).
+        t = np.array([self.now()])
+        for members in planes.values():
+            jd, fr = jd_of(t)
+            _, r, v = SatrecArray([s for _, s in members]).sgp4(jd, fr)
+            r, v = r[:, 0], v[:, 0]
+            h = np.cross(r, v)
+            node = np.cross(np.array([0.0, 0.0, 1.0]), h)
+            u = [math.atan2(float(np.dot(np.cross(node[k], r[k]), h[k]) / np.linalg.norm(h[k])),
+                            float(np.dot(node[k], r[k]))) % (2 * math.pi)
+                 for k in range(len(members))]
+            order = sorted(range(len(members)), key=lambda k: -u[k])
+            members[:] = [members[k] for k in order]
+        self.planes = planes
+
+    def _plane_of(self, tle):
+        for key, members in self.planes.items():
+            if any(t[0] == tle[0] for t, _ in members):
+                return key
+        return None
+
+    def _assign(self, sid, tle):
+        self.assign[sid] = tle
+        self.sats[sid] = Satrec.twoline2rv(tle[1], tle[2])
+        self.names[sid] = tle[0]
+        self.battery.setdefault(sid, 78.0 + (7 * len(self.battery)) % 20)
+
+    def _select_train(self, n: int) -> list[tuple]:
+        """n consecutive in-plane satellites whose first GS pass is earliest."""
+        if n <= 0:
+            return []
+        t0 = self.now()
+        times = t0 + np.arange(0, 12 * 3600.0, 30.0)
+        best, best_t = None, float("inf")
+        for members in self.planes.values():
+            if len(members) < 2:
+                continue
+            r, _, _ = self._propagate([s for _, s in members], times)
+            el = self._elev(r)
+            first = [times[np.argmax(e > ELEV_MASK_DEG)] if np.any(e > ELEV_MASK_DEG)
+                     else float("inf") for e in el]
+            m = len(members)
+            for i in range(m):
+                idx = [(i + k) % m for k in range(min(n, m))]
+                if any(np.linalg.norm(r[idx[k], 0] - r[idx[k + 1], 0]) >= ISL_MAX_KM
+                       for k in range(len(idx) - 1)):
+                    continue
+                ft = min(first[k] for k in idx)
+                if ft < best_t:
+                    best_t, best = ft, [members[k][0] for k in idx]
+        if best is None:
+            best = [t for t, _ in self.ops[:max(n, 2)]]
+        train = list(best)
+        while len(train) < n:              # plane full: continue in the next one
+            nxt = self._next_free(train)
+            if nxt is None:
+                break
+            train.append(nxt)
+        return train[:n]
+
+    def _next_free(self, taken: list[tuple]):
+        """Next satellite for a new node: behind the train's tail in the same
+        plane, else the nearest satellite of an adjacent plane."""
+        used = {t[0] for t in taken}
+        if not taken:
+            tr = self._select_train(1)
+            return tr[0] if tr else None
+        tail = taken[-1]
+        key = self._plane_of(tail)
+        members = self.planes.get(key, [])
+        names = [t[0] for t, _ in members]
+        if tail[0] in names:
+            i = names.index(tail[0])
+            for k in range(1, len(members)):
+                cand = members[(i + k) % len(members)][0]
+                if cand[0] not in used:
+                    return cand
+        # adjacent plane: closest unused satellite to the tail right now
+        t = np.array([self.now()])
+        tail_r, _, _ = self._propagate([Satrec.twoline2rv(tail[1], tail[2])], t)
+        best, best_d = None, float("inf")
+        for k, mem in self.planes.items():
+            if k == key:
+                continue
+            for tle, s in mem:
+                if tle[0] in used:
+                    continue
+                r, _, _ = self._propagate([s], t)
+                d = float(np.linalg.norm(r[0, 0] - tail_r[0, 0]))
+                if d < best_d:
+                    best, best_d = tle, d
+        return best
+
+    def set_sat_ids(self, ids: list[str]) -> bool:
+        """Grow/shrink the constellation; existing nodes keep their orbits."""
+        ids = list(ids)
+        with self.lock:
+            if ids == self.sat_ids:
+                return False
+            for sid in list(self.assign):
+                if sid not in ids:
+                    for d in (self.assign, self.sats, self.names, self.battery):
+                        d.pop(sid, None)
+            for sid in ids:
+                if sid not in self.assign:
+                    order = [self.assign[s] for s in ids if s in self.assign]
+                    tle = self._next_free(order)
+                    if tle is None:
+                        continue
+                    self._assign(sid, tle)
+            self.sat_ids = [s for s in ids if s in self.assign]
+        self.recompute_plan()
+        return True
+
+    def isl_edges(self) -> list[list[str]]:
+        if self.topology is None:
+            ids = self.sat_ids
+            return [[ids[i], ids[j]] for i in range(len(ids)) for j in range(i + 1, len(ids))]
+        return self.topology.edges(self.sat_ids)
 
     # -- clock ---------------------------------------------------------------
     def now(self) -> float:
@@ -263,37 +413,6 @@ class OrbitSim:
         r_ecef = teme_to_ecef(r, times[None, :])
         return r_ecef, v, e
 
-    def _select_pair(self):
-        """Adjacent in-plane operational pair with the earliest GS pass."""
-        recs = [(t, Satrec.twoline2rv(t[1], t[2])) for t in self.tles]
-        mm = np.median([s.no_kozai for _, s in recs])
-        ops = [(t, s) for t, s in recs if abs(s.no_kozai - mm) / mm < 0.002]
-        planes = {}
-        for t, s in ops:
-            key = round(math.degrees(s.nodeo) / 30.0)  # 6 planes ~30 deg apart
-            planes.setdefault(key % 12, []).append((t, s))
-        t0 = self.now()
-        times = t0 + np.arange(0, 12 * 3600.0, 30.0)
-        best, best_t = None, float("inf")
-        for members in planes.values():
-            if len(members) < 2:
-                continue
-            members.sort(key=lambda ts: (math.degrees(ts[1].argpo + ts[1].mo)) % 360)
-            r, _, _ = self._propagate([s for _, s in members], times)
-            el = self._elev(r)
-            first = [times[np.argmax(e > ELEV_MASK_DEG)] if np.any(e > ELEV_MASK_DEG)
-                     else float("inf") for e in el]
-            for i in range(len(members)):
-                j = (i + 1) % len(members)
-                # leader passes first; follower is the next satellite behind it
-                ft = min(first[i], first[j])
-                d = np.linalg.norm(r[i, 0] - r[j, 0])
-                if d < ISL_MAX_KM and ft < best_t:
-                    best_t, best = ft, (members[j][0], members[i][0])
-        if best is None:  # fall back to the first two operational satellites
-            best = (ops[0][0], ops[1][0])
-        return best
-
     def _elev(self, r_ecef):
         rho = r_ecef - self.gs_ecef
         rng = np.linalg.norm(rho, axis=-1)
@@ -302,17 +421,27 @@ class OrbitSim:
     def recompute_plan(self, t0: float | None = None):
         t0 = self.now() if t0 is None else t0
         times = t0 + np.arange(0, HORIZON_S, STEP_S)
-        ids = self.sat_ids
-        r, _, _ = self._propagate([self.sats[s] for s in ids], times)
-        el = self._elev(r)
+        with self.lock:
+            ids = list(self.sat_ids)
+            recs = [self.sats[s] for s in ids]
         plan = {}
-        for i, sid in enumerate(ids):
-            plan[f"GS|{sid}"] = windows_from_mask(times, el[i] > ELEV_MASK_DEG, el[i])
-        for i in range(len(ids)):
-            for j in range(i + 1, len(ids)):
+        if ids:
+            r, _, _ = self._propagate(recs, times)
+            el = self._elev(r)
+            for i, sid in enumerate(ids):
+                plan[f"GS|{sid}"] = windows_from_mask(times, el[i] > ELEV_MASK_DEG, el[i])
+            gating = getattr(self.topology, "isl_gating", "geometry")
+            for a, b in self.isl_edges():
+                if a not in ids or b not in ids:
+                    continue
+                i, j = ids.index(a), ids.index(b)
+                key = "|".join(sorted((a, b)))
+                if gating == "always":
+                    plan[key] = [{"start": float(times[0]), "end": float(times[-1] + STEP_S)}]
+                    continue
                 rng = np.linalg.norm(r[i] - r[j], axis=-1)
                 ok = los_clear(r[i], r[j]) & (rng < ISL_MAX_KM)
-                plan["|".join(sorted((ids[i], ids[j])))] = windows_from_mask(times, ok)
+                plan[key] = windows_from_mask(times, ok)
         with self.lock:
             self.plan, self.plan_t0 = plan, t0
 
@@ -331,9 +460,18 @@ class OrbitSim:
 
     def state(self) -> dict:
         t = self.now()
-        ids = self.sat_ids
+        with self.lock:
+            ids = list(self.sat_ids)
+            recs = [self.sats[s] for s in ids]
+            plan = self.plan
+        sub = subsolar_point(t)
+        base = {"t": t, "speed": self.speed, "mode": self.mode,
+                "subsolar": {"lat": round(sub[0], 2), "lon": round(sub[1], 2)},
+                "gs": self.gs, "tle_source": self.tle_source}
+        if not ids:
+            return dict(base, sats={}, links={})
         times = np.array([t, t + 1.0])
-        r, v, _ = self._propagate([self.sats[s] for s in ids], times)
+        r, v, _ = self._propagate(recs, times)
         lat, lon, alt = ecef_to_geodetic(r[:, 0])
         sun = sun_dir_ecef(t)
         lit = sunlit(r[:, 0], sun)
@@ -347,7 +485,7 @@ class OrbitSim:
             dt_min = dt_real * self.speed / 60.0
             drain = 0.35 + (0.25 if in_gs else 0.0)
             gain = 0.9 if lit[i] else 0.0
-            self.battery[sid] = float(min(100.0, max(5.0, self.battery[sid] + (gain - drain) * dt_min)))
+            self.battery[sid] = float(min(100.0, max(5.0, self.battery.get(sid, 80.0) + (gain - drain) * dt_min)))
             nxt = self.next_window(f"GS|{sid}", t)
             sats[sid] = {
                 "name": self.names[sid], "lat": round(float(lat[i]), 3),
@@ -360,18 +498,17 @@ class OrbitSim:
                 "next_los": nxt["end"] if nxt else None,
             }
         links = {}
-        for key in self.plan:
+        for key in plan:
             a, b = key.split("|")
+            if b not in ids or (a != "GS" and a not in ids):
+                continue
             up = self.link_up(a, b, t)
             if a == "GS":
                 rng = sats[b]["range_gs_km"]
             else:
                 rng = float(np.linalg.norm(r[ids.index(a), 0] - r[ids.index(b), 0]))
             links[key] = {"up": up, "range_km": round(rng, 0)}
-        sub = subsolar_point(t)
-        return {"t": t, "speed": self.speed, "mode": self.mode, "sats": sats,
-                "links": links, "subsolar": {"lat": round(sub[0], 2), "lon": round(sub[1], 2)},
-                "gs": self.gs, "tle_source": self.tle_source}
+        return dict(base, sats=sats, links=links)
 
     def next_window(self, key, t):
         for w in self.plan.get(key, []):
@@ -382,13 +519,20 @@ class OrbitSim:
     def ground_tracks(self, back_s=2400.0, fwd_s=6000.0, step=30.0) -> dict:
         t = self.now()
         times = t + np.arange(-back_s, fwd_s, step)
-        r, _, _ = self._propagate([self.sats[s] for s in self.sat_ids], times)
+        with self.lock:
+            ids = list(self.sat_ids)
+            recs = [self.sats[s] for s in ids]
+        if not ids:
+            return {}
+        r, _, _ = self._propagate(recs, times)
         lat, lon, _ = ecef_to_geodetic(r)
         return {sid: {"t0": float(times[0]), "step": step,
                       "lat": np.round(lat[i], 2).tolist(), "lon": np.round(lon[i], 2).tolist()}
-                for i, sid in enumerate(self.sat_ids)}
+                for i, sid in enumerate(ids)}
 
     def plan_snapshot(self) -> dict:
         return {"t0": self.plan_t0, "horizon_s": HORIZON_S, "windows": self.plan,
                 "pair": {sid: self.names[sid] for sid in self.sat_ids},
+                "planes": {sid: self._plane_of(self.assign[sid]) for sid in self.sat_ids},
+                "isl_gating": getattr(self.topology, "isl_gating", "geometry"),
                 "elev_mask_deg": ELEV_MASK_DEG, "isl_max_km": ISL_MAX_KM}
