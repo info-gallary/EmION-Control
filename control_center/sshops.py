@@ -159,7 +159,10 @@ def deploy_agent(host: str, user: str, port: int, config: dict,
         stdout.read()
 
         # restart agent detached; log to agent.log
-        cmd = (f"pkill -f '{AGENT_PATTERN}' 2>/dev/null; sleep 1; cd {remote_dir} && "
+        # not pkill: this command line itself contains ".../agent.py", so pkill -f would
+        # match and kill the very shell that is about to start the agent
+        cmd = (f"for p in $(pgrep -f '{AGENT_PATTERN}'); do [ \"$p\" != \"$$\" ] && kill \"$p\"; done "
+               f"2>/dev/null; sleep 1; cd {remote_dir} && "
                f"(nohup {py} {remote_dir}/agent.py > agent.log 2>&1 < /dev/null &) ; "
                f"sleep 3 && pgrep -f '{remote_dir}/[a]gent.py' >/dev/null "
                f"&& echo STARTED || (echo FAILED; tail -n 20 agent.log)")
